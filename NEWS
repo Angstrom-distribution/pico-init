@@ -1,3 +1,32 @@
+# CHANGES WITH 0.5.3:
+
+        Memory savings for machines with 32 MiB of RAM. Behaviour is
+        unchanged apart from the smaller default log ring.
+
+##        logd:
+
+        * The ring cap defaults to MemTotal/64, clamped to 256 kB..2 MiB,
+          instead of a fixed 2 MiB: 512 kB at 32 MiB of RAM, 2 MiB from 128
+          MiB up. --max-bytes= still overrides it. On a 32 MiB guest
+          /run/logd holds 231 kB instead of 1,368 kB after about 3 MB of log
+          traffic.
+
+        * picoctl status <unit> streams the ring and keeps only the last N
+          matches instead of reading both ring files into heap, and
+          picolog -f frees its initial copy before it follows. Output is
+          unchanged.
+
+##        devd:
+
+        * The rules-file table grows on demand and the mount and rule-link
+          tables are allocated on first use. devd calls malloc_trim() once
+          coldplug is done. On a 32 MiB guest its PSS plus swap drops from
+          256 kB to 173 kB.
+
+##        Contributions from:
+
+        Koen Kooi
+
 # CHANGES WITH 0.5.2:
 
         Modules named in modules-load.d and on the kernel command line are
