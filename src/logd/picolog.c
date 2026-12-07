@@ -2171,6 +2171,13 @@ static int run_show(void) {
                 goto finish;
         }
 
+        /* The initial dump is done; do not hold the ring copy while following. */
+        ring = logd_ring_free(ring);
+        free(list);
+        free(out);
+        list = NULL;
+        out = NULL;
+
         fflush(stdout);
         while (!stop_requested) {
                 LogdRing *fresh = NULL;

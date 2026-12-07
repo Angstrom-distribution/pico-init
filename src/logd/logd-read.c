@@ -514,72 +514,225 @@ const LogdEntry *logd_ring_entry(const LogdRing *r, size_t index) {
         return &r->entries[index];
 }
 
+/* Streaming state for logd_ring_read_filtered(): a carry buffer holding at
+ * most one partial entry plus a read chunk, and copies of the last
+ * `max` matching entries. Peak heap is bounded by those, not the ring size. */
+typedef struct FilterState {
+        const char *unit;
+        size_t max; /* 0: keep every match */
+        char *buf;
+        size_t len, cap;
+        char **kept; /* raw bytes of matching entries, oldest at `head` */
+        size_t *kept_len;
+        size_t n_kept, kept_cap, head;
+} FilterState;
+
+#define FILTER_CHUNK 16384
+
+static void filter_state_clear(FilterState *s) {
+        for (size_t i = 0; i < s->n_kept; i++)
+                free(s->kept[i]);
+        free(s->kept);
+        free(s->kept_len);
+        free(s->buf);
+}
+
+static int filter_keep(FilterState *s, const char *raw, size_t raw_len) {
+        char *copy = malloc(raw_len);
+        size_t slot;
+
+        if (!copy)
+                return -ENOMEM;
+        memcpy(copy, raw, raw_len);
+
+        if (s->max == 0 || s->n_kept < s->max) {
+                if (s->n_kept == s->kept_cap) {
+                        size_t new_cap = s->kept_cap == 0 ? 16 : s->kept_cap * 2;
+                        char **k;
+                        size_t *l;
+
+                        if (s->max > 0 && new_cap > s->max)
+                                new_cap = s->max;
+
+                        k = realloc(s->kept, new_cap * sizeof(*k));
+                        if (!k) {
+                                free(copy);
+                                return -ENOMEM;
+                        }
+                        s->kept = k;
+                        l = realloc(s->kept_len, new_cap * sizeof(*l));
+                        if (!l) {
+                                free(copy);
+                                return -ENOMEM;
+                        }
+                        s->kept_len = l;
+                        s->kept_cap = new_cap;
+                }
+                slot = s->n_kept++;
+        } else {
+                /* Window full: the oldest match is replaced. */
+                slot = s->head;
+                free(s->kept[slot]);
+                s->head = (s->head + 1) % s->n_kept;
+        }
+
+        s->kept[slot] = copy;
+        s->kept_len[slot] = raw_len;
+        return 0;
+}
+
+/* Parse and filter every complete entry in the carry buffer, then move the
+ * incomplete remainder to its front. Same decisions as parse_entries(). */
+static int filter_drain(FilterState *s) {
+        size_t pos = 0;
+
+        for (;;) {
+                LogdReadField fields[MAX_FIELDS_PER_ENTRY];
+                size_t n_fields = 0, end = 0;
+                ParseResult r = parse_one_entry(s->buf, s->len, pos, fields, &n_fields, &end);
+
+                if (r == ENTRY_INCOMPLETE)
+                        break;
+
+                if (r == ENTRY_OK) {
+                        LogdEntry e = { fields, n_fields, s->buf + pos, end - pos };
+
+                        if (logd_entry_matches_unit(&e, s->unit)) {
+                                int k = filter_keep(s, s->buf + pos, end - pos);
+
+                                if (k < 0)
+                                        return k;
+                        }
+                }
+
+                pos = end;
+        }
+
+        if (pos > 0) {
+                s->len -= pos;
+                if (s->len > 0)
+                        memmove(s->buf, s->buf + pos, s->len);
+        }
+        return 0;
+}
+
+/* Stream one file through the filter. The carry buffer persists across
+ * files, so the two ring files parse as one concatenated stream. */
+static int filter_file(FilterState *s, const char *path) {
+        int fd = open(path, O_RDONLY | O_CLOEXEC);
+        int r = 0;
+
+        if (fd < 0)
+                return errno == ENOENT ? 0 : -errno;
+
+        for (;;) {
+                ssize_t n;
+
+                if (s->cap - s->len < FILTER_CHUNK) {
+                        char *nb = realloc(s->buf, s->len + FILTER_CHUNK);
+
+                        if (!nb) {
+                                r = -ENOMEM;
+                                break;
+                        }
+                        s->buf = nb;
+                        s->cap = s->len + FILTER_CHUNK;
+                }
+
+                n = read(fd, s->buf + s->len, s->cap - s->len);
+                if (n < 0) {
+                        if (errno == EINTR)
+                                continue;
+                        r = -errno;
+                        break;
+                }
+                if (n == 0)
+                        break;
+
+                s->len += (size_t) n;
+                r = filter_drain(s);
+                if (r < 0)
+                        break;
+        }
+
+        close(fd);
+        return r;
+}
+
 int logd_ring_read_filtered(const char *runtime_dir, const char *unit, size_t max_entries, LogdRing **ret) {
-        LogdRing *full;
-        LogdRing *filtered;
-        size_t n_match = 0, keep, skip_from_start;
+        FilterState s = { .unit = unit, .max = max_entries };
+        char *rotated_path = NULL, *active_path = NULL;
+        char *buf = NULL;
+        size_t total = 0, off = 0, consumed = 0;
+        LogdEntry *entries = NULL;
+        size_t n_entries = 0;
+        LogdRing *ring;
         int r;
 
-        if (!ret)
+        if (!ret || !runtime_dir)
                 return -EINVAL;
 
-        r = logd_ring_read(runtime_dir, &full);
+        r = ring_path(runtime_dir, LOGD_RING_ROTATED_NAME, &rotated_path);
         if (r < 0)
                 return r;
 
-        /* Count matches first so the tail-N cutoff is exact. */
-        for (size_t i = 0; i < full->n_entries; i++)
-                if (logd_entry_matches_unit(&full->entries[i], unit))
-                        n_match++;
-
-        keep = (max_entries > 0 && max_entries < n_match) ? max_entries : n_match;
-        skip_from_start = n_match - keep;
-
-        filtered = calloc(1, sizeof(*filtered));
-        if (!filtered) {
-                logd_ring_free(full);
-                return -ENOMEM;
+        r = ring_path(runtime_dir, LOGD_RING_ACTIVE_NAME, &active_path);
+        if (r < 0) {
+                free(rotated_path);
+                return r;
         }
 
-        filtered->entries = keep > 0 ? malloc(keep * sizeof(LogdEntry)) : NULL;
-        if (keep > 0 && !filtered->entries) {
-                free(filtered);
-                logd_ring_free(full);
-                return -ENOMEM;
+        r = filter_file(&s, rotated_path);
+        if (r == 0)
+                r = filter_file(&s, active_path);
+
+        free(rotated_path);
+        free(active_path);
+
+        if (r < 0) {
+                filter_state_clear(&s);
+                return r;
         }
 
-        {
-                size_t seen = 0, out_idx = 0;
+        /* Concatenate the kept entries oldest first and parse them again so
+         * the result aliases one buffer, as before. */
+        for (size_t i = 0; i < s.n_kept; i++)
+                total += s.kept_len[i];
 
-                for (size_t i = 0; i < full->n_entries && out_idx < keep; i++) {
-                        if (!logd_entry_matches_unit(&full->entries[i], unit))
-                                continue;
-
-                        if (seen < skip_from_start) {
-                                seen++;
-                                continue;
-                        }
-
-                        /* Steal the field array; blank the source so freeing
-                         * `full` does not double-free it. */
-                        filtered->entries[out_idx] = full->entries[i];
-                        full->entries[i].fields = NULL;
-                        full->entries[i].n_fields = 0;
-                        out_idx++;
-                        seen++;
+        if (total > 0) {
+                buf = malloc(total);
+                if (!buf) {
+                        filter_state_clear(&s);
+                        return -ENOMEM;
                 }
 
-                filtered->n_entries = out_idx;
+                for (size_t i = 0; i < s.n_kept; i++) {
+                        size_t slot = (s.head + i) % s.n_kept;
+
+                        memcpy(buf + off, s.kept[slot], s.kept_len[slot]);
+                        off += s.kept_len[slot];
+                }
+        }
+        filter_state_clear(&s);
+
+        r = parse_entries(buf, total, &entries, &n_entries, &consumed);
+        if (r < 0) {
+                free(buf);
+                return r;
         }
 
-        /* The kept entries still alias full->buf: move it into `filtered`. */
-        filtered->buf = full->buf;
-        filtered->buf_len = full->buf_len;
-        full->buf = NULL;
+        ring = calloc(1, sizeof(*ring));
+        if (!ring) {
+                for (size_t i = 0; i < n_entries; i++)
+                        free(entries[i].fields);
+                free(entries);
+                free(buf);
+                return -ENOMEM;
+        }
 
-        logd_ring_free(full);
+        ring_init(ring, buf, total, entries, n_entries);
 
-        *ret = filtered;
+        *ret = ring;
         return 0;
 }
 
