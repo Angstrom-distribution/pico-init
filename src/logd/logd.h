@@ -15,8 +15,12 @@
 #define LOGD_RUNTIME_DIR "/run/logd"
 
 /* Two-file ring: an active file and one rotated predecessor, rotation at half
- * the cap. */
+ * the cap. The cap is MemTotal/LOGD_MAX_BYTES_RAM_DIVISOR clamped to
+ * [LOGD_MIN_MAX_BYTES, LOGD_DEFAULT_MAX_BYTES], so a small device does not
+ * give a full 2 MiB of its RAM to the ring as it fills. */
 #define LOGD_DEFAULT_MAX_BYTES ((size_t) (2 * 1024 * 1024))
+#define LOGD_MIN_MAX_BYTES ((size_t) (256 * 1024))
+#define LOGD_MAX_BYTES_RAM_DIVISOR 64
 
 /* Ring filenames only -- joined against whatever directory the writer is
  * configured with (settable, logd-write.h), never against LOGD_RUNTIME_DIR
