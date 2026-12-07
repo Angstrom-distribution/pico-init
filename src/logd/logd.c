@@ -34,6 +34,7 @@
 #include <string.h>
 #include <sys/epoll.h>
 #include <sys/stat.h>
+#include <sys/sysinfo.h>
 #include <unistd.h>
 
 #include "../signal.h"
@@ -158,6 +159,27 @@ static int logd_parse_argv(int argc, char *argv[], const char **runtime_dir, lon
         return 0;
 }
 
+/* 0 when MemTotal is unknown, leaving the writer's built-in default. */
+static size_t logd_ram_scaled_max_bytes(void) {
+        struct sysinfo si;
+        unsigned long long total;
+        size_t cap;
+
+        if (sysinfo(&si) < 0 || si.totalram == 0)
+                return 0;
+
+        total = (unsigned long long) si.totalram * (si.mem_unit ? si.mem_unit : 1);
+        total /= LOGD_MAX_BYTES_RAM_DIVISOR;
+
+        if (total > LOGD_DEFAULT_MAX_BYTES)
+                cap = LOGD_DEFAULT_MAX_BYTES;
+        else if (total < LOGD_MIN_MAX_BYTES)
+                cap = LOGD_MIN_MAX_BYTES;
+        else
+                cap = (size_t) total;
+        return cap;
+}
+
 int main(int argc, char *argv[]) {
         LogdWriter *writer = NULL;
         LogdRecv *recv_ctx = NULL;
@@ -165,6 +187,7 @@ int main(int argc, char *argv[]) {
         PicoSignal *sig = NULL;
         const char *runtime_dir_override = NULL;
         long max_bytes_override = -1;
+        size_t scaled;
         int stdout_fd, syslog_fd;
         int epoll_fd = -1;
         bool activated;
@@ -188,6 +211,8 @@ int main(int argc, char *argv[]) {
                 (void) logd_writer_set_runtime_dir(writer, runtime_dir_override);
         if (max_bytes_override > 0)
                 (void) logd_writer_set_max_bytes(writer, (size_t) max_bytes_override);
+        else if ((scaled = logd_ram_scaled_max_bytes()) > 0)
+                (void) logd_writer_set_max_bytes(writer, scaled);
 
         r = logd_writer_open(writer);
         if (r < 0) {
