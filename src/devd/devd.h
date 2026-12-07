@@ -157,10 +157,11 @@ struct Devd {
         DevdRuleDevice *rule_device;
 
         /* --- what has been done --- */
-        DevdMount mounts[DEVD_MAX_MOUNTS];
+        /* Allocated on first use: most machines never mount or link anything. */
+        DevdMount *mounts;
         size_t n_mounts;
 
-        DevdRuleLink rule_links[DEVD_MAX_RULE_LINKS];
+        DevdRuleLink *rule_links;
         size_t n_rule_links;
 
         /*
