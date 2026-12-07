@@ -875,16 +875,12 @@ static bool ends_in_rules(const char *name) {
 }
 
 int devd_ruleset_load_dirs(DevdRuleSet *rs, const char * const *dirs) {
-        RulesFile *files;
-        size_t n_files = 0;
+        RulesFile *files = NULL;
+        size_t n_files = 0, cap_files = 0;
         int loaded = 0, r = 0;
 
         if (!rs || !dirs)
                 return -EINVAL;
-
-        files = calloc(DEVD_RULES_FILES_MAX, sizeof(*files));
-        if (!files)
-                return -ENOMEM;
 
         for (size_t d = 0; dirs[d]; d++) {
                 struct dirent *e;
@@ -924,6 +920,26 @@ int devd_ruleset_load_dirs(DevdRuleSet *rs, const char * const *dirs) {
                                         continue;
                                 }
 
+                                /* Grown on demand: a full-size table is
+                                 * 76 kB of heap for a handful of files. */
+                                if (n_files == cap_files) {
+                                        size_t cap = cap_files ? cap_files * 2 : 8;
+                                        RulesFile *grown;
+
+                                        if (cap > DEVD_RULES_FILES_MAX)
+                                                cap = DEVD_RULES_FILES_MAX;
+
+                                        grown = realloc(files, cap * sizeof(*files));
+                                        if (!grown) {
+                                                (void) closedir(dd);
+                                                free(files);
+                                                return -ENOMEM;
+                                        }
+
+                                        files = grown;
+                                        cap_files = cap;
+                                }
+
                                 n_files++;
 
                                 /* memcpy, not snprintf: the length was checked
@@ -940,7 +956,8 @@ int devd_ruleset_load_dirs(DevdRuleSet *rs, const char * const *dirs) {
                 (void) closedir(dd);
         }
 
-        qsort(files, n_files, sizeof(*files), rules_file_compare);
+        if (n_files > 0)
+                qsort(files, n_files, sizeof(*files), rules_file_compare);
 
         for (size_t i = 0; i < n_files; i++) {
                 if (files[i].path[0] == '\0')

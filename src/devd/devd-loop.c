@@ -20,6 +20,7 @@
 #include <dirent.h>
 #include <errno.h>
 #include <limits.h>
+#include <malloc.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -181,6 +182,8 @@ Devd *devd_free(Devd *d) {
          */
         d->rules = devd_ruleset_free(d->rules);
         free(d->rule_device);
+        free(d->mounts);
+        free(d->rule_links);
 
         if (d->epoll_fd >= 0)
                 (void) close(d->epoll_fd);
@@ -244,10 +247,16 @@ static void mount_record(Devd *d, const char *devname, const char *dir) {
                 return;
         }
 
-        m = &d->mounts[d->n_mounts];
-
         if (strlen(devname) >= sizeof(m->devname) || strlen(dir) >= sizeof(m->dir))
                 return;
+
+        if (!d->mounts) {
+                d->mounts = calloc(DEVD_MAX_MOUNTS, sizeof(*d->mounts));
+                if (!d->mounts)
+                        return;
+        }
+
+        m = &d->mounts[d->n_mounts];
 
         strcpy(m->devname, devname);
         strcpy(m->dir, dir);
@@ -288,10 +297,16 @@ static void rule_link_record(Devd *d, const char *devname, const char *link) {
                 return;
         }
 
-        l = &d->rule_links[d->n_rule_links];
-
         if (strlen(devname) >= sizeof(l->devname) || strlen(link) >= sizeof(l->path))
                 return;
+
+        if (!d->rule_links) {
+                d->rule_links = calloc(DEVD_MAX_RULE_LINKS, sizeof(*d->rule_links));
+                if (!d->rule_links)
+                        return;
+        }
+
+        l = &d->rule_links[d->n_rule_links];
 
         strcpy(l->devname, devname);
         strcpy(l->path, link);
@@ -1132,6 +1147,11 @@ int devd_startup(Devd *d) {
         r = devd_coldplug(d);
         if (r < 0)
                 return r;
+
+#if defined(__GLIBC__)
+        /* The rules-directory scan leaves a hole below the permanent tables. */
+        malloc_trim(0);
+#endif
 
         devd_queue_update(d);
         return 0;
