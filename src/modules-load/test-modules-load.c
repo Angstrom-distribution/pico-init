@@ -26,7 +26,7 @@
 
 static char *root;
 static char dir_a[PATH_MAX], dir_b[PATH_MAX], dir_c[PATH_MAX];
-static char stub[PATH_MAX], loadlog[PATH_MAX], cmdline[PATH_MAX];
+static char stub[PATH_MAX], loadlog[PATH_MAX], cmdline[PATH_MAX], moddir[PATH_MAX];
 static char *dirs[4];
 
 static void reset(void) {
@@ -57,7 +57,7 @@ static const char *loaded(void) {
 }
 
 static int run(size_t *n, size_t *failed) {
-        PicoModulesLoad c = { .dirs = dirs, .cmdline = cmdline, .modprobe = stub };
+        PicoModulesLoad c = { .dirs = dirs, .cmdline = cmdline, .modprobe = stub, .moddir = moddir };
 
         return pico_modules_load_run(&c, n, failed);
 }
@@ -260,12 +260,39 @@ static void test_failure_continues(void) {
 
         /* A modprobe that cannot be run fails every module, none stops the others. */
         {
-                PicoModulesLoad c = { .dirs = dirs, .cmdline = cmdline, .modprobe = "/nonexistent/modprobe" };
+                PicoModulesLoad c = {
+                        .dirs = dirs, .cmdline = cmdline, .modprobe = "/nonexistent/modprobe", .moddir = moddir
+                };
 
                 ASSERT_EQ_INT(pico_modules_load_run(&c, &n, &failed), 0);
                 ASSERT_EQ_INT(n, 3);
                 ASSERT_EQ_INT(failed, 3);
         }
+}
+
+/* A name the kernel has no module for is not a failure; one it has is. */
+static void test_unknown_module(void) {
+        PicoModulesLoad c = { .dirs = dirs, .cmdline = cmdline, .modprobe = "/nonexistent/modprobe" };
+        char path[PATH_MAX + 16];
+        size_t n, failed;
+
+        snprintf(path, sizeof(path), "%s/nomodules", root);
+        c.moddir = path;
+        reset();
+        set_cmdline("modules_load=first\n");
+        ASSERT_EQ_INT(pico_modules_load_run(&c, &n, &failed), 0);
+        ASSERT_EQ_INT(failed, 0);
+
+        c.moddir = moddir;
+        reset();
+        set_cmdline("modules_load=absent\n");
+        ASSERT_EQ_INT(pico_modules_load_run(&c, &n, &failed), 0);
+        ASSERT_EQ_INT(failed, 0);
+
+        reset();
+        set_cmdline("modules_load=in-kernel,by:alias:42,first\n");
+        ASSERT_EQ_INT(pico_modules_load_run(&c, &n, &failed), 0);
+        ASSERT_EQ_INT(failed, 3);
 }
 
 static void test_cmdline(void) {
@@ -325,7 +352,7 @@ static void write_script(const char *name, const char *body) {
 }
 
 static int run_with(const char *modprobe, size_t *n, size_t *failed) {
-        PicoModulesLoad c = { .dirs = dirs, .cmdline = cmdline, .modprobe = modprobe };
+        PicoModulesLoad c = { .dirs = dirs, .cmdline = cmdline, .modprobe = modprobe, .moddir = moddir };
 
         return pico_modules_load_run(&c, n, failed);
 }
@@ -533,7 +560,7 @@ static bool test_real_kmod(void) {
         reset();
         set_cmdline("modules_load=nosuch\n");
         ASSERT_EQ_INT(run_with(cmd, &n, &failed), 0);
-        ASSERT_EQ_INT(failed, 1);
+        ASSERT_EQ_INT(failed, 0);
 
         return true;
 }
@@ -566,6 +593,15 @@ int main(void) {
         dirs[1] = dir_b;
         dirs[2] = dir_c;
         dirs[3] = NULL;
+        snprintf(moddir, sizeof(moddir), "%s/moddir", root);
+        ASSERT_EQ_INT(test_mkdir(root, "moddir"), 0);
+        ASSERT_EQ_INT(test_write_file(moddir,
+                                      "modules.dep",
+                                      "kernel/first.ko:\nkernel/missing.ko.xz:\nkernel/last.ko: kernel/first.ko\n"
+                                      "kernel/ugly.ko:\nkernel/nvme/bad.ko:\nkernel/other-mod.ko.zst:\n"),
+                      0);
+        ASSERT_EQ_INT(test_write_file(moddir, "modules.builtin", "kernel/fs/in_kernel.ko\n"), 0);
+        ASSERT_EQ_INT(test_write_file(moddir, "modules.alias", "# comment\nalias by:alias:* first\n"), 0);
 
         snprintf(cmd,
                  sizeof(cmd),
@@ -583,6 +619,7 @@ int main(void) {
         test_edge_cases();
         test_comments_and_blanks();
         test_failure_continues();
+        test_unknown_module();
         test_cmdline();
         test_skip();
         test_defaults();

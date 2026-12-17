@@ -6,10 +6,13 @@
 #include <ctype.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <fnmatch.h>
+#include <limits.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <sys/utsname.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -257,6 +260,62 @@ static int run_modprobe(const char *modprobe, const char *name, char *why, size_
         return -1;
 }
 
+/* Whether a modules.dep or modules.builtin line is about the module `name`. */
+static bool path_is_module(char *line, const char *name) {
+        char *base, *ext;
+
+        line[strcspn(line, ":\n")] = '\0';
+        base = strrchr(line, '/');
+        base = base ? base + 1 : line;
+        ext = strstr(base, ".ko");
+        if (ext)
+                *ext = '\0';
+        return same_module(base, name);
+}
+
+/* False only when the kernel is known not to have `name`: no modules directory,
+ * or neither an entry in modules.dep or modules.builtin nor a matching alias. */
+static bool module_known(const char *moddir, const char *name) {
+        static const char * const lists[] = { "modules.dep", "modules.builtin" };
+        char path[PATH_MAX], line[MODULES_LOAD_LINE_MAX + 1];
+        struct utsname u;
+        bool found = false;
+        FILE *f;
+
+        if (!moddir) {
+                if (uname(&u) < 0)
+                        return true;
+                snprintf(path, sizeof(path), "/lib/modules/%s", u.release);
+        } else
+                snprintf(path, sizeof(path), "%s", moddir);
+        if (access(path, F_OK) < 0)
+                return errno != ENOENT;
+
+        for (size_t i = 0; !found && i < 3; i++) {
+                char file[PATH_MAX + 32];
+
+                snprintf(file, sizeof(file), "%s/%s", path, i < 2 ? lists[i] : "modules.alias");
+                f = fopen(file, "re");
+                if (!f) {
+                        if (i == 0)
+                                return true;
+                        continue;
+                }
+                while (!found && fgets(line, sizeof(line), f)) {
+                        if (i < 2)
+                                found = path_is_module(line, name);
+                        else if (strncmp(line, "alias ", 6) == 0) {
+                                char *pattern = line + 6;
+
+                                pattern[strcspn(pattern, " \n")] = '\0';
+                                found = fnmatch(pattern, name, 0) == 0;
+                        }
+                }
+                (void) fclose(f);
+        }
+        return found;
+}
+
 int pico_modules_load_run(const PicoModulesLoad *c, size_t *n_modules, size_t *n_failed) {
         char **files = NULL, **names = NULL, **denied = NULL;
         char *text = NULL;
@@ -307,6 +366,10 @@ int pico_modules_load_run(const PicoModulesLoad *c, size_t *n_modules, size_t *n
                         pico_log(PICO_LOG_INFO,
                                  "modules-load: '%s' is deny-listed by the kernel command line",
                                  *n);
+                        continue;
+                }
+                if (!module_known(c->moddir, *n)) {
+                        pico_log(PICO_LOG_WARNING, "modules-load: the kernel has no module '%s'", *n);
                         continue;
                 }
                 pico_log(PICO_LOG_WARNING, "modules-load: failed to load '%s': %s", *n, why);

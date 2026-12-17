@@ -15,8 +15,8 @@
  * is KMOD_PROBE_APPLY_BLACKLIST in systemd's module_load_and_warn(). kmod,
  * busybox (built with or without FEATURE_MODPROBE_BLACKLIST) and toybox all
  * accept it, so it is passed without asking which modprobe this is. A module
- * that fails and is named in module_blacklist= on the kernel command line is
- * not counted as a failure, as in systemd.
+ * that fails and is named in module_blacklist= on the kernel command line, or
+ * that the kernel does not have, is not counted as a failure, as in systemd.
  */
 
 #pragma once
@@ -30,6 +30,7 @@ typedef struct PicoModulesLoad {
         char * const *dirs;  /* NULL-terminated, in priority order */
         const char *cmdline; /* the kernel command line file, /proc/cmdline */
         const char *modprobe;
+        const char *moddir; /* NULL for /lib/modules/$(uname -r) */
 } PicoModulesLoad;
 
 /* The default directories, in systemd's priority order. */
