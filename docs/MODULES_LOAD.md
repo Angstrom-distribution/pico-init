@@ -13,7 +13,9 @@ In a file, a line is one module name. Leading and trailing white space is remove
 
 ## What it does
 
-Each distinct name is passed to `/sbin/modprobe -b -- <name>` once, one run after another. A name that modprobe refuses is logged as `modules-load: failed to load '<name>': ...` and the next name is still tried. When any name failed, the program exits with status 1 after the last one, so the unit shows as failed; nothing waits on that. A module the kernel does not have also fails the unit, because modprobe's exit status does not tell that from other failures; systemd only warns about it.
+Each distinct name is passed to `/sbin/modprobe -b -- <name>` once, one run after another. A name that modprobe refuses is logged as `modules-load: failed to load '<name>': ...` and the next name is still tried. When any name failed, the program exits with status 1 after the last one, so the unit shows as failed; nothing waits on that. A module the kernel does not have is logged as `modules-load: the kernel has no module '<name>'` and not counted, as in systemd: modprobe's exit status does not tell this case apart, so after a failure the name is looked up in `modules.dep`, `modules.builtin` and `modules.alias` of the running kernel.
+
+After the last name, `/sys/kernel/config` is mounted as configfs if it exists and nothing is mounted there. configfs creates that directory itself, so with configfs as a module it only appears once the module is loaded.
 
 ## Blacklists
 
