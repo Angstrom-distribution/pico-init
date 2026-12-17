@@ -9,12 +9,28 @@
  * tell the two apart.
  */
 
+#include <errno.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/mount.h>
+#include <sys/stat.h>
 
 #include "../util.h"
 #include "modules-load.h"
+
+/* configfs creates its own mount point, so with configfs as a module PID 1
+ * finds nothing to mount on until the module has been loaded. */
+static void mount_configfs(void) {
+        static const char where[] = "/sys/kernel/config";
+        struct stat a, b;
+
+        if (stat(where, &a) < 0 || stat("/sys/kernel", &b) < 0 || a.st_dev != b.st_dev)
+                return;
+        if (mount("configfs", where, "configfs", MS_NOSUID | MS_NOEXEC | MS_NODEV, NULL) < 0 &&
+            errno != EBUSY && errno != ENODEV)
+                pico_log(PICO_LOG_WARNING, "modules-load: mounting %s: %s", where, strerror(errno));
+}
 
 int main(int argc, char *argv[]) {
         const PicoModulesLoad c = {
@@ -31,6 +47,7 @@ int main(int argc, char *argv[]) {
         }
 
         r = pico_modules_load_run(&c, &n, &failed);
+        mount_configfs();
         if (r < 0) {
                 pico_log(PICO_LOG_ERR, "modules-load: %s", strerror(-r));
                 return EXIT_FAILURE;
