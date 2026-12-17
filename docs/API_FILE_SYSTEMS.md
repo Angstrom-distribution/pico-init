@@ -34,7 +34,9 @@ gets the kernel default.
 
 `/sys/kernel/config` is mounted so that configfs consumers such as the USB
 gadget tree (`/sys/kernel/config/usb_gadget`) work; without the mount that
-path is an empty sysfs directory.
+path is an empty sysfs directory. configfs creates the directory itself, so
+the entry is skipped when it does not exist. With configfs as a module,
+[pico-modules-load](MODULES_LOAD.md) mounts it after loading the module.
 
 ### Failure handling
 
