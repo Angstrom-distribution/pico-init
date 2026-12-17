@@ -164,6 +164,13 @@ int mount_setup(void) {
                         continue;
                 }
 
+                /* configfs makes this directory itself; as a module it is not
+                 * there yet, and pico-modules-load mounts it once it is. */
+                if (strcmp(p->type, "configfs") == 0 && access(p->where, F_OK) < 0 && errno == ENOENT) {
+                        pico_log(PICO_LOG_DEBUG, "%s does not exist, not mounting configfs", p->where);
+                        continue;
+                }
+
                 r = make_dir(p->where);
                 if (r < 0) {
                         pico_log(PICO_LOG_WARNING, "%s: cannot create mount point: %s", p->where, strerror(-r));
