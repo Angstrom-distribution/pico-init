@@ -19,6 +19,7 @@
 #include <string.h>
 #include <strings.h>
 #include <sys/reboot.h>
+#include <sys/time.h>
 #include <sys/utsname.h>
 #include <sys/wait.h>
 #include <time.h>
@@ -693,7 +694,7 @@ int main(int argc, char *argv[]) {
         int64_t clock_target = 0;
         int clock_restored;
         char hostname_name[HOST_NAME_MAX + 1];
-        int hostname_r;
+        int hostname_r, timezone_r;
         struct utsname uts;
         int objective;
         int r;
@@ -708,6 +709,15 @@ int main(int argc, char *argv[]) {
                 puts("pico-init: not running as PID 1, exiting");
                 return EXIT_SUCCESS;
         }
+
+        /*
+         * The first settimeofday() with a timezone and no time after boot
+         * makes Linux add the timezone's offset to the clock, for an RTC kept
+         * in local time. netd sets the timezone from DHCP option 101 that way,
+         * so the first lease moved the clock by the zone's offset. A zero
+         * timezone uses that first call up; later calls only set the timezone.
+         */
+        timezone_r = settimeofday(NULL, &(struct timezone){ 0 }) < 0 ? -errno : 0;
 
         /*
          * Before anything else. The kernel mounts the root filesystem and
@@ -738,6 +748,9 @@ int main(int argc, char *argv[]) {
                 pico_log(PICO_LOG_WARNING, "dev_setup: %s", strerror(-r));
         else
                 pico_log(PICO_LOG_DEBUG, "dev_setup: %d /dev symlinks in place", r);
+
+        if (timezone_r < 0)
+                pico_log(PICO_LOG_WARNING, "settimeofday: %s", strerror(-timezone_r));
 
         /* Needs the root filesystem mount_setup() left alone (/etc/hostname
          * lives there) and nothing else; best-effort, same as dev_setup. */
