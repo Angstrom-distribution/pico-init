@@ -9,6 +9,10 @@
           that was netd's call; PID 1 now spends that first call on a zero
           timezone.
 
+##        Contributions from:
+
+        Koen Kooi
+
 # CHANGES WITH 0.5.3:
 
         Memory savings for machines with 32 MiB of RAM. Behaviour is
