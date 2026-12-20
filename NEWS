@@ -1,3 +1,14 @@
+# CHANGES WITH 0.5.4:
+
+##        PID 1:
+
+        * The clock no longer jumps by the timezone's offset at the first
+          DHCP lease with a timezone (option 101). On a machine whose RTC
+          runs in local time Linux adds the offset on the first
+          settimeofday() after boot that has a timezone and no time, and
+          that was netd's call; PID 1 now spends that first call on a zero
+          timezone.
+
 # CHANGES WITH 0.5.3:
 
         Memory savings for machines with 32 MiB of RAM. Behaviour is
