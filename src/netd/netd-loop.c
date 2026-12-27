@@ -923,6 +923,7 @@ static const char * const netd_epoll_source_table[_NETD_EPOLL_SOURCE_MAX] = {
         [NETD_EPOLL_SNTP] = "sntp",
         [NETD_EPOLL_LLDP] = "lldp",
         [NETD_EPOLL_NDISC] = "ndisc",
+        [NETD_EPOLL_RADV] = "radv",
 };
 
 const char *netd_epoll_source_to_string(NetdEpollSource s) {

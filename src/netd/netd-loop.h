@@ -39,6 +39,7 @@ typedef enum NetdEpollSource {
         NETD_EPOLL_SNTP,
         NETD_EPOLL_LLDP,
         NETD_EPOLL_NDISC,
+        NETD_EPOLL_RADV,
         _NETD_EPOLL_SOURCE_MAX,
 } NetdEpollSource;
 

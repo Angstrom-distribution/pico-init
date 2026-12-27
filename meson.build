@@ -371,6 +371,8 @@ netd_own_sources = files(
   'src/netd/ndisc/ndisc-iid.c',
   # The per-link solicitation, receive and expiry engine.
   'src/netd/ndisc/ndisc-link.c',
+  # The per-link router advertisement sender (IPv6SendRA=).
+  'src/netd/ndisc/radv-link.c',
 )
 
 # The DHCPv4 implementation lifted from systemd v261.2 (commit 4925d9f07f).
@@ -506,6 +508,10 @@ netd_tests = [
   'test-netd-ndisc-iid',
   # Router advertisements over a veth pair in a private network namespace.
   'test-netd-ndisc-link',
+  # The router advertisement sender over a veth pair in a private network
+  # namespace. Its solicitation timing waits out the 3 s minimum between
+  # advertisements, about 30 s, so it has its own timeout below.
+  'test-netd-radv-link',
   # Router advertisements end to end through an in-process netd. It waits
   # out real lifetimes, about 40 s, so it has its own timeout below.
   'test-netd-ra',
@@ -520,7 +526,13 @@ foreach t : netd_tests
     include_directories: netd_includes,
     link_with: [netd_core, pico_init_core],
   )
-  test(t, exe, timeout: t == 'test-netd-ra' ? 120 : 30)
+  timeout = 30
+  if t == 'test-netd-ra'
+    timeout = 120
+  elif t == 'test-netd-radv-link'
+    timeout = 90
+  endif
+  test(t, exe, timeout: timeout)
 endforeach
 
 # netctl's own tests: each built from only the one netctl-*.c file it is
