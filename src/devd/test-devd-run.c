@@ -24,10 +24,14 @@
 
 #include <errno.h>
 #include <limits.h>
+#include <signal.h>
+#include <stdbool.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/resource.h>
 #include <sys/stat.h>
+#include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -38,6 +42,11 @@
 #include "devd-run.h"
 
 #define USB_DEV "/devices/platform/soc/usb1/1-1"
+
+/* The unprivileged user the fork-failure case drops to when run as root. */
+#define NOBODY_ID 65534
+
+static bool skipped;
 
 static void write_script(const char *dir, const char *name, const char *body) {
         char path[PATH_MAX];
@@ -512,6 +521,107 @@ static void test_queue_bounds(void) {
         free(root);
 }
 
+/*
+ * The child side of test_fork_failure_retry(): one child that does not exit
+ * while fork(2) fails, then a queued command that starts on a retry alone.
+ */
+static void fork_failure_case(const char *root) {
+        static char * const env[] = { (char *) "PATH=/usr/sbin:/usr/bin:/sbin:/bin", NULL };
+
+        struct rlimit saved, one;
+        DevdRun run;
+        pid_t hang;
+
+        devd_run_init(&run);
+        ASSERT_EQ_INT(devd_run_set_helper_dir(&run, root), 0);
+
+        ASSERT_EQ_INT(devd_run_submit(&run, "/devices/test/hang", "hang.sh 60", env), 0);
+        ASSERT_EQ_INT(run.n_children, 1);
+        hang = run.children[0].pid;
+        ASSERT_TRUE(!devd_run_retry_wanted(&run));
+
+        ASSERT_EQ_INT(getrlimit(RLIMIT_NPROC, &saved), 0);
+        one = saved;
+        one.rlim_cur = 1;
+        ASSERT_EQ_INT(setrlimit(RLIMIT_NPROC, &one), 0);
+
+        ASSERT_EQ_INT(devd_run_submit(&run, "/devices/test/later", "slow.sh 0", env), 0);
+        if (run.n_started != 1) {
+                (void) setrlimit(RLIMIT_NPROC, &saved);
+                (void) kill(hang, SIGKILL);
+                fprintf(stderr, "test-devd-run: RLIMIT_NPROC does not make fork(2) fail here\n");
+                _exit(77);
+        }
+
+        ASSERT_EQ_INT(devd_run_queued(&run), 1);
+        ASSERT_TRUE(devd_run_retry_wanted(&run));
+
+        /* Still failing: kept, and a retry still wanted. */
+        (void) devd_run_reap(&run);
+        ASSERT_EQ_INT(devd_run_queued(&run), 1);
+        ASSERT_TRUE(devd_run_retry_wanted(&run));
+
+        /* What the loop's retry timer does once fork works again, with the
+         * first child still running and so no SIGCHLD to bring it. */
+        ASSERT_EQ_INT(setrlimit(RLIMIT_NPROC, &saved), 0);
+        (void) devd_run_reap(&run);
+        ASSERT_EQ_INT(devd_run_queued(&run), 0);
+        ASSERT_TRUE(!devd_run_retry_wanted(&run));
+        ASSERT_EQ_INT(run.n_started, 2);
+        ASSERT_EQ_INT(run.n_dropped, 0);
+
+        ASSERT_EQ_INT(kill(hang, SIGKILL), 0);
+        drain(&run, 10000);
+        ASSERT_EQ_INT(devd_run_pending(&run), 0);
+        ASSERT_EQ_INT(run.n_failed, 1);
+
+        devd_run_done(&run);
+}
+
+/*
+ * RLIMIT_NPROC makes fork(2) fail. Root is exempt from it, so a root run
+ * drops to an unprivileged user, in a child so the other cases keep root.
+ */
+static void test_fork_failure_retry(void) {
+        char *root = test_tmpdir_new();
+        int status;
+        pid_t pid;
+
+        ASSERT_TRUE(root != NULL);
+        write_helpers(root);
+        write_script(root, "hang.sh", "#!/bin/sh\nexec sleep \"$1\"\n");
+        ASSERT_EQ_INT(chmod(root, 0755), 0);
+
+        fflush(NULL);
+        pid = fork();
+        ASSERT_TRUE(pid >= 0);
+
+        if (pid == 0) {
+                if (geteuid() == 0 && (setgid(NOBODY_ID) < 0 || setuid(NOBODY_ID) < 0)) {
+                        fprintf(stderr,
+                                "test-devd-run: cannot drop to uid %d: %s\n",
+                                NOBODY_ID,
+                                strerror(errno));
+                        _exit(77);
+                }
+
+                fork_failure_case(root);
+                _exit(0);
+        }
+
+        ASSERT_EQ_INT(waitpid(pid, &status, 0), pid);
+        test_rm_rf(root);
+        free(root);
+
+        ASSERT_TRUE(WIFEXITED(status));
+        if (WEXITSTATUS(status) == 77) {
+                skipped = true;
+                return;
+        }
+
+        ASSERT_EQ_INT(WEXITSTATUS(status), 0);
+}
+
 int main(void) {
         test_split();
         test_run_end_to_end();
@@ -521,6 +631,12 @@ int main(void) {
         test_order_per_device();
         test_queue_owns_copies();
         test_queue_bounds();
+        test_fork_failure_retry();
+
+        if (skipped) {
+                fprintf(stderr, "test-devd-run: other checks passed, the fork failure case was skipped\n");
+                return 77;
+        }
 
         return 0;
 }

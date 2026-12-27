@@ -156,6 +156,8 @@ Devd *devd_free(Devd *d) {
                 (void) pico_timer_cancel(d->timer, d->settle_event);
         if (d->queue_event)
                 (void) pico_timer_cancel(d->timer, d->queue_event);
+        if (d->run_retry_event)
+                (void) pico_timer_cancel(d->timer, d->run_retry_event);
 
         /* A stopped devd handles nothing, so settle must not take its last
          * word as current. `udevadm control --exit` waits on the process
@@ -1231,7 +1233,7 @@ static int dispatch_uevent_source(Devd *d, struct devd_epoll_tag *tag, uint32_t 
 /* --- queue state --- */
 
 /* Nothing to do here: firing is the point, devd_loop_run() calls
- * devd_queue_update() after every iteration. */
+ * devd_queue_update() after every iteration. The RUN+= retry timer uses it too. */
 static void devd_queue_recheck(void *userdata, usec_t now) {
         (void) userdata;
         (void) now;
@@ -1251,6 +1253,17 @@ void devd_queue_update(Devd *d) {
          * queued next; this starts it. One non-blocking waitpid(). */
         if (devd_run_queued(&d->run) > 0)
                 (void) devd_run_reap(&d->run);
+
+        if (devd_run_retry_wanted(&d->run) && !d->run_retry_event) {
+                r = pico_timer_add(
+                                d->timer,
+                                usec_add(now_monotonic(), DEVD_RUN_RETRY_MSEC * USEC_PER_MSEC),
+                                devd_queue_recheck,
+                                d,
+                                &d->run_retry_event);
+                if (r < 0)
+                        pico_log(PICO_LOG_WARNING, "devd: cannot arm the RUN+= retry: %s", strerror(-r));
+        }
 
         if ((size_t) snprintf(path, sizeof(path), "%s/%s", d->sys_root, DEVD_KERNEL_SEQNUM_FILE) >=
             sizeof(path))

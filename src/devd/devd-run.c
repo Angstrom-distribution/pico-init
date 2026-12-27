@@ -70,6 +70,10 @@ size_t devd_run_queued(const DevdRun *r) {
         return r ? r->n_queued : 0;
 }
 
+bool devd_run_retry_wanted(const DevdRun *r) {
+        return r && r->retry && r->n_queued > 0;
+}
+
 int devd_run_split(const char *cmd, char argv[][DEVD_RUN_ARG_MAX], size_t max) {
         const char *p = cmd;
         size_t n = 0;
@@ -402,6 +406,8 @@ static void run_dispatch(DevdRun *r) {
         DevdRunLane *prev = NULL, *l = r->lanes;
         bool dequeued = false;
 
+        r->retry = false;
+
         while (l) {
                 DevdRunLane *next = l->next;
 
@@ -414,14 +420,15 @@ static void run_dispatch(DevdRun *r) {
 
                         k = run_fork(r, l, l->head->cmd, l->head->have_env ? l->head->env : NULL);
 
-                        /* With a child running its SIGCHLD brings another
-                         * try; with none, nothing would, and settle would
+                        /* Kept while a child runs, retried on its exit or
+                         * on the caller's timer; with none, settle would
                          * wait on this command for good. */
                         if (k < 0 && r->n_children > 0) {
                                 pico_log(PICO_LOG_DEBUG,
                                          "devd: cannot start %s yet: %s",
                                          l->head->cmd,
                                          strerror(-k));
+                                r->retry = true;
                                 break;
                         }
 
@@ -494,14 +501,16 @@ int devd_run_submit(DevdRun *r, const char *devpath, const char *cmd, char * con
                         if (k >= 0)
                                 return 0;
 
-                        /* A running child's exit brings another try from
-                         * the queue; with none, nothing would. */
+                        /* Queued and retried while a child runs; with none,
+                         * nothing would retry it. */
                         if (r->n_children == 0) {
                                 pico_log(PICO_LOG_WARNING, "devd: cannot start %s: %s", args[0], strerror(-k));
                                 if (fresh)
                                         lane_free(r, l, NULL);
                                 return k;
                         }
+
+                        r->retry = true;
                 }
         }
 
