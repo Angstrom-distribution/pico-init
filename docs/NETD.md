@@ -150,6 +150,8 @@ matches on `Name=` alone, or not at all if it has none.
 | `NTP=` | IPv4 and IPv6 address literals, space-separated | SNTP servers. A link-local IPv6 server takes its interface by name or index, as `fe80::1%eth0` or `fe80::1%2`; without one it is asked on each link the file is applied to. A host name, `::`, a multicast or an IPv4-mapped address, and a `%ifname` on any other address are rejected. |
 | `IPv6AcceptRA=` | boolean | Take addresses and routes from IPv6 router advertisements; see [IPv6 router advertisements](#ipv6-router-advertisements). Unset, it is on unless the link forwards IPv6. |
 | `IPv6Token=` | as `[IPv6AcceptRA] Token=` | Legacy spelling of `Token=`. |
+| `IPv6SendRA=` | boolean | Send IPv6 router advertisements on the link, with the prefixes of the [`[IPv6Prefix]`](#ipv6prefix) sections; see [Sending IPv6 router advertisements](#sending-ipv6-router-advertisements). Default no. |
+| `IPv6Forwarding=` | boolean | Value of `/proc/sys/net/ipv6/conf/<link>/forwarding`. Unset, netd writes 1 on a link that sends router advertisements and leaves it alone otherwise. |
 | `DHCPServer=` | boolean | Run a DHCPv4 server on the link. Default no. |
 | `LLDP=` | boolean, `routers-only` | Receive LLDP neighbour announcements. Default no. |
 | `EmitLLDP=` | boolean, `nearest-bridge`, `non-tpmr-bridge`, `customer-bridge` | Transmit LLDP to the given group address. `yes` means `nearest-bridge`. Default no. |
@@ -368,6 +370,52 @@ link, where `systemd-networkd` also hashes the SSID. Without a machine ID,
 `prefixstable` falls back to EUI-64 where the link has a 6 byte hardware
 address and makes no address otherwise.
 
+### [IPv6SendRA]
+
+Read only with `IPv6SendRA=yes`. Repeated sections are one set of keys.
+
+| Key | Default | Behaviour |
+| --- | --- | --- |
+| `RouterLifetimeSec=` | 1800 | Router lifetime of the advertisements, a time span. 0 announces no default route; a non-zero value below 4 s is raised to 4 s and one above 9000 s, `infinity` included, is lowered to 9000 s, each with a warning. A fraction of a second is rounded up. An empty value restores the default. |
+| `DNS=` | empty | IPv6 servers to announce (RDNSS, RFC 8106), space-separated, accumulating across lines; an empty value clears the list. `_link_local` stands for the link's own link-local address. `::` and other tokens that are not an IPv6 server address are skipped with a warning. At most 8; the rest are ignored with a warning. |
+| `EmitDNS=` | yes | `no` sends no RDNSS option. |
+
+Without `DNS=`, the IPv6 servers of `[Network] DNS=` are announced, except
+null, link-local and loopback addresses. Servers are announced with a
+lifetime of 3600 s.
+
+Time spans are a bare number of seconds, `infinity`, or numbers with units
+`us`, `ms`, `s`, `m`/`min`, `h`/`hr` and `d` (with the long spellings
+`usec`, `msec`, `sec`, `second`, `minute`, `hour`, `day` and their plurals),
+summed, as `1h 30min`.
+
+### [IPv6Prefix]
+
+One section per advertised prefix, read only with `IPv6SendRA=yes`. Each
+section, in the file or in a drop-in, is its own prefix.
+
+| Key | Default | Behaviour |
+| --- | --- | --- |
+| `Prefix=` | none | `address/length`; without a length it is a /128. Bits past the length are cleared. |
+| `OnLink=` | yes | The L flag: hosts add an on-link route for the prefix. |
+| `AddressAutoconfiguration=` | yes | The A flag: hosts form SLAAC addresses in the prefix, which needs a /64. |
+| `ValidLifetimeSec=` | 3600 | Valid lifetime, a time span; `infinity` is sent as all ones. |
+| `PreferredLifetimeSec=` | 1800 | Preferred lifetime, a time span; `infinity` is sent as all ones. |
+
+A value that cannot be parsed, or a finite lifetime of 2^32 - 1 s or more,
+drops the whole section with a warning naming the file and line. So does a
+section without `Prefix=`, with a null, link-local or multicast prefix, with a
+prefix length below 3, or with a preferred lifetime above its valid lifetime.
+The same prefix in a later section replaces the earlier one; a prefix that
+overlaps an earlier one with a different length is dropped. At most 8
+prefixes are kept, the rest ignored with a warning.
+
+`OnLink=no` with `AddressAutoconfiguration=yes` gives hosts addresses in the
+prefix and sends all their traffic, also to other hosts in the prefix,
+through the router. With `RouterLifetimeSec=0` as well, hosts have no route
+for those addresses at all. netd adds no address or route for an advertised
+prefix on its own side.
+
 ### Root qdisc
 
 The kernel applies `net.core.default_qdisc` as the root qdisc of a link with
@@ -461,6 +509,15 @@ Everything not listed above. Notably:
   allow and deny lists, `RouteTable=`, `QuickAck=`, `NetLabel=`, `NFTSet=`,
   temporary (privacy) addresses and `IPv6PrivacyExtensions=`, more than one
   token per link, and `DHCPv6Client=`.
+- Of sending router advertisements: `[IPv6SendRA]` `RouterPreference=`,
+  `HopLimit=`, `ReachableTimeSec=`, `RetransmitSec=`, `Managed=`,
+  `OtherInformation=`, `Domains=`, `EmitDomains=`, `DNSLifetimeSec=`,
+  `UplinkInterface=` and the home agent keys; `[IPv6Prefix]` `Assign=`,
+  `Token=` and `RouteMetric=`; the `[IPv6RoutePrefix]`, `[IPv6PREF64Prefix]`
+  and `[IPv6PrefixDelegation]` sections, `DHCPPrefixDelegation=` and
+  `IPv6PrefixDelegation=`; the MTU option. With `IPv6SendRA=yes`, one of
+  these set to anything but `systemd-networkd`'s default is a warning saying
+  the advertisements do not carry it; otherwise it is dropped at debug level.
 - `[Address]` keys `Broadcast=` (it is derived from the prefix), `HomeAddress=`,
   `ManageTemporaryAddress=`, `AutoJoin=`, `NetLabel=` and `NFTSet=`, null
   addresses taken from an address pool, and IPv4 address conflict detection.
@@ -608,6 +665,58 @@ the link losing its `.network` match, and the link going away. A reload that
 changes only `[IPv6AcceptRA]` keys keeps what was learnt and applies the new
 settings at once.
 
+## Sending IPv6 router advertisements
+
+With `IPv6SendRA=yes`, netd advertises itself as a router on the link: a
+default router with the lifetime of `RouterLifetimeSec=`, the prefixes of the
+`[IPv6Prefix]` sections, DNS servers, and the link's hardware address. Hosts
+with SLAAC form addresses in the prefixes and route through netd's link-local
+address. The link needs multicast and a non-zero 6-byte hardware address;
+`IPv6SendRA=yes` on any other link is said once at info level and sends
+nothing. Hop limit, reachable time and retransmit timer are 0 (unspecified),
+the M and O flags are off, and the router preference is medium.
+
+Advertisements go to `ff02::1` from the link-local address, once the link has
+carrier and that address has passed duplicate address detection. The first
+is sent at once, the next ones at random intervals of up to 16 s for the first
+three, then between 200 s and 600 s, or up to the router lifetime when that is
+shorter (RFC 4861 6.2.4). A router solicitation from the link (hop limit 255,
+link-local or unspecified source, well-formed options) is answered with a
+multicast advertisement within 0.5 s; two advertisements are always at
+least 3 s apart, so a burst of solicitations gets one answer. Solicitations
+from netd's own address are ignored.
+
+A reload that changes the advertised content updates the running sender and
+starts the fast first intervals again. A prefix that is no longer configured
+is sent with zero lifetimes in the next three advertisements, so hosts
+deprecate their addresses in it at once and drop its on-link route
+(RFC 9096). A reload with the same content changes nothing on the wire.
+
+When `IPv6SendRA=` goes off on a reload, the link loses its `.network`
+match, or netd exits, one last advertisement with router lifetime 0 tells
+hosts to stop using netd as a default router. Carrier loss stops the
+advertisements without one.
+
+`IPv6AcceptRA=` unset means off on an advertising link, as in
+`systemd-networkd`; `IPv6AcceptRA=yes` takes advertisements from other
+routers on the link while netd sends its own.
+
+The kernel answers neighbour solicitations with the router flag only while
+the link forwards, and a host stops using a default router whose neighbour
+advertisement lacks that flag (RFC 4861 7.2.5). So netd writes 1 to
+`/proc/sys/net/ipv6/conf/<link>/forwarding` on an advertising link, unless
+`IPv6Forwarding=` says otherwise, and only when the value differs. Each 0 to
+1 change makes the kernel remove the default routes it learnt from
+advertisements in the whole namespace; netd installs the ones it took itself
+again right after. When nothing asks for a value any more (a reload, a lost
+match), netd writes back the value it found; at exit and when the link goes
+away the value is left. `all/forwarding` and `default/forwarding` are never
+written, so whether packets are forwarded between links stays a
+system setting. A write the kernel refuses is a warning, once per link, and
+the advertisements still go out.
+
+The sender keeps at most 8 prefixes and 8 DNS servers per link.
+
 ## DNS: /etc/resolv.conf
 
 netd writes `/etc/resolv.conf` directly, replacing it atomically with
@@ -739,6 +848,7 @@ is tmpfs.
 | `/etc/localtime` | Symlink to the DHCP-supplied zone. |
 | `/proc/sys/net/ipv6/conf/<link>/accept_ra` | `0` on every matched link; see [IPv6 router advertisements](#ipv6-router-advertisements). |
 | `/proc/sys/net/ipv6/conf/<link>/mtu` | The advertised MTU, with `UseMTU=`. |
+| `/proc/sys/net/ipv6/conf/<link>/forwarding` | `1` on a link with `IPv6SendRA=yes`, or the value of `IPv6Forwarding=`; see [Sending IPv6 router advertisements](#sending-ipv6-router-advertisements). |
 | `/var/lib/netd/clock` | Mtime marks the last accepted SNTP sync. |
 
 The formats are netd's own and stable; they are not `systemd-networkd`'s

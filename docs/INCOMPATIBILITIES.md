@@ -602,6 +602,32 @@ read in each search directory, as in `systemd-networkd`: there is no
 - `netctl cat` prints the `.network` file without its drop-ins, where
   `networkctl cat` prints both. `netctl status` lists them.
 
+Sending router advertisements (`IPv6SendRA=`) differs from
+`systemd-networkd` in these ways:
+
+- A link-local or multicast `Prefix=` drops its `[IPv6Prefix]` section with a
+  warning; hosts ignore such a prefix.
+- The same prefix twice: the later section wins. Overlapping prefixes of
+  different lengths: the first wins. `systemd-networkd` decides both by hash
+  order.
+- At most 8 `[IPv6Prefix]` sections and 8 `[IPv6SendRA] DNS=` servers, with a
+  warning past that. `systemd-networkd` has no limit.
+- Without `[IPv6SendRA] DNS=` the IPv6 servers of `[Network] DNS=` are sent,
+  and nothing beyond that: there is no `UplinkInterface=` and no fallback to
+  an uplink's servers.
+- A solicitation is answered with a multicast advertisement after up to
+  0.5 s, at least 3 s after the previous one. `systemd-networkd` answers each
+  at once by unicast.
+- A reload that changes only the advertised content updates the running
+  sender, and a removed prefix is sent with zero lifetimes in the next three
+  advertisements. `systemd-networkd` stops the sender, sending router
+  lifetime 0, starts it again, and does not withdraw prefixes.
+- The forwarding sysctl netd wrote for `IPv6SendRA=` or `IPv6Forwarding=` is
+  set back when the file stops asking for it. `systemd-networkd` leaves it.
+- Time spans take the units listed in [NETD.md](NETD.md#ipv6sendra), not
+  every spelling systemd accepts.
+- No MTU option. `systemd-networkd` adds one only after the link MTU changes.
+
 ## See also
 
 - [ARCHITECTURE.md](ARCHITECTURE.md) for the unit model and the job engine.
