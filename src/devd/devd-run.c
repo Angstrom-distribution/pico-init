@@ -400,6 +400,7 @@ static bool slot_free(DevdRun *r) {
  */
 static void run_dispatch(DevdRun *r) {
         DevdRunLane *prev = NULL, *l = r->lanes;
+        bool dequeued = false;
 
         while (l) {
                 DevdRunLane *next = l->next;
@@ -425,6 +426,7 @@ static void run_dispatch(DevdRun *r) {
                         }
 
                         j = lane_pop(r, l);
+                        dequeued = true;
                         if (k < 0) {
                                 r->n_dropped++;
                                 pico_log(PICO_LOG_WARNING, "devd: cannot start %s: %s", j->cmd, strerror(-k));
@@ -441,7 +443,10 @@ static void run_dispatch(DevdRun *r) {
                 l = next;
         }
 
-        if (r->n_dropped_full > 0 && r->n_queued < DEVD_RUN_QUEUE_MAX) {
+        /* A command leaving the queue is what makes room. The count alone
+         * says nothing at the byte bound, where every refused submit would
+         * otherwise log twice. */
+        if (r->n_dropped_full > 0 && dequeued) {
                 pico_log(PICO_LOG_WARNING,
                          "devd: %u RUN+= command(s) refused while the queue was full",
                          r->n_dropped_full);
