@@ -3,7 +3,8 @@
 
 /*
  * IPv6 neighbour discovery messages (RFC 4861): the router advertisement a
- * host receives and the router solicitation it sends, and the lifetime rules
+ * host receives and the router solicitation it sends, the advertisement a
+ * router sends and the solicitation it receives, and the lifetime rules
  * SLAAC applies to what an advertisement carries (RFC 4862).
  *
  * Pure code: no I/O, no allocation, no clock. Every byte of an advertisement
@@ -104,6 +105,8 @@ int ndisc_ra_parse_header(const uint8_t *buf, size_t len, NdiscRaHeader *ret);
  * ndisc_ra_check_options() before acting on any option.
  */
 void ndisc_opt_iter_init(NdiscOptIter *it, const uint8_t *buf, size_t len);
+/* The same for a message whose options start at `offset`: 8 for a solicitation. */
+void ndisc_opt_iter_init_at(NdiscOptIter *it, const uint8_t *buf, size_t len, size_t offset);
 int ndisc_opt_iter_next(NdiscOptIter *it, NdiscOpt *ret);
 
 /* 0 when every option is well framed, or -EBADMSG. */
@@ -141,6 +144,37 @@ int ndisc_opt_dnssl_next(const NdiscOpt *opt, size_t *pos, char name[NDISC_DNSSL
  * fills the checksum of a raw ICMPv6 socket. Returns the length.
  */
 size_t ndisc_rs_build(uint8_t *buf, const uint8_t *hw, size_t hw_len);
+
+/*
+ * A received router solicitation: type 133, code 0, at least 8 bytes, options
+ * well framed from offset 8, and no source link-layer address option when the
+ * source was the unspecified address (RFC 4861 4.1, 6.1.1). 0 or -EBADMSG.
+ */
+int ndisc_rs_check(const uint8_t *buf, size_t len, bool src_unspecified);
+
+/* What a router advertisement carries, for ndisc_ra_build(). */
+typedef struct NdiscRaBuild {
+        uint8_t hop_limit;
+        NdiscPref pref;                  /* sent as 00 when router_lifetime is 0, RFC 4191 2.2 */
+        uint16_t router_lifetime;        /* seconds */
+        const uint8_t *sllao;            /* 6 bytes, or NULL for none */
+        const NdiscPrefixInfo *prefixes; /* flags sent as given, whatever the length */
+        size_t n_prefixes;
+        const struct in6_addr *rdnss; /* no RDNSS option when n_rdnss is 0 */
+        size_t n_rdnss;
+        uint32_t rdnss_lifetime;
+} NdiscRaBuild;
+
+/* Header, SLLAO, 16 prefixes (configured and withdrawn), RDNSS with 8 servers. */
+#define NDISC_RA_BUILD_MAX (NDISC_RA_HEADER_LEN + 8 + 16 * 32 + 8 + 8 * 16)
+
+/*
+ * A router advertisement into `buf`: the fixed part, then the SLLAO, the
+ * prefix options and the RDNSS option in that order. Managed, other,
+ * reachable time and retransmit timer are 0. The kernel fills the checksum.
+ * Returns the length, or 0 when it does not fit in `size`.
+ */
+size_t ndisc_ra_build(uint8_t *buf, size_t size, const NdiscRaBuild *ra);
 
 /* The deadline of a lifetime received at `now`: USEC_INFINITY for
  * NDISC_LIFETIME_INFINITE, saturating rather than wrapping otherwise. */

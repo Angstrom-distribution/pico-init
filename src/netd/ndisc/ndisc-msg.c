@@ -51,10 +51,14 @@ int ndisc_ra_parse_header(const uint8_t *buf, size_t len, NdiscRaHeader *ret) {
         return 0;
 }
 
-void ndisc_opt_iter_init(NdiscOptIter *it, const uint8_t *buf, size_t len) {
+void ndisc_opt_iter_init_at(NdiscOptIter *it, const uint8_t *buf, size_t len, size_t offset) {
         it->buf = buf;
         it->len = len;
-        it->off = NDISC_RA_HEADER_LEN;
+        it->off = offset;
+}
+
+void ndisc_opt_iter_init(NdiscOptIter *it, const uint8_t *buf, size_t len) {
+        ndisc_opt_iter_init_at(it, buf, len, NDISC_RA_HEADER_LEN);
 }
 
 int ndisc_opt_iter_next(NdiscOptIter *it, NdiscOpt *ret) {
@@ -227,6 +231,94 @@ size_t ndisc_rs_build(uint8_t *buf, const uint8_t *hw, size_t hw_len) {
         buf[9] = 1;
         memcpy(buf + 10, hw, 6);
         return NDISC_RS_HEADER_LEN + 8;
+}
+
+int ndisc_rs_check(const uint8_t *buf, size_t len, bool src_unspecified) {
+        NdiscOptIter it;
+        NdiscOpt opt;
+        int r;
+
+        if (!buf || len < NDISC_RS_HEADER_LEN || buf[0] != NDISC_RS_TYPE || buf[1] != 0)
+                return -EBADMSG;
+
+        ndisc_opt_iter_init_at(&it, buf, len, NDISC_RS_HEADER_LEN);
+        while ((r = ndisc_opt_iter_next(&it, &opt)) > 0)
+                if (opt.type == NDISC_OPT_SLLAO && src_unspecified)
+                        return -EBADMSG;
+
+        return r;
+}
+
+static void put16_at(uint8_t *p, uint16_t v) {
+        p[0] = (uint8_t) (v >> 8);
+        p[1] = (uint8_t) v;
+}
+
+static void put32_at(uint8_t *p, uint32_t v) {
+        p[0] = (uint8_t) (v >> 24);
+        p[1] = (uint8_t) (v >> 16);
+        p[2] = (uint8_t) (v >> 8);
+        p[3] = (uint8_t) v;
+}
+
+static uint8_t pref_to_bits(NdiscPref pref) {
+        switch (pref) {
+        case NDISC_PREF_HIGH:
+                return 1;
+        case NDISC_PREF_LOW:
+                return 3;
+        default:
+                return 0;
+        }
+}
+
+size_t ndisc_ra_build(uint8_t *buf, size_t size, const NdiscRaBuild *ra) {
+        size_t len = NDISC_RA_HEADER_LEN + (ra->sllao ? 8 : 0) + ra->n_prefixes * 32 +
+                        (ra->n_rdnss > 0 ? 8 + ra->n_rdnss * 16 : 0);
+        uint8_t *p;
+
+        /* An RDNSS option of more than 127 servers would not fit its length byte. */
+        if (!buf || len > size || ra->n_rdnss > 127 || (ra->n_prefixes > 0 && !ra->prefixes) ||
+            (ra->n_rdnss > 0 && !ra->rdnss))
+                return 0;
+
+        memset(buf, 0, len);
+        buf[0] = NDISC_RA_TYPE;
+        buf[4] = ra->hop_limit;
+        if (ra->router_lifetime > 0)
+                buf[5] = (uint8_t) (pref_to_bits(ra->pref) << 3);
+        put16_at(buf + 6, ra->router_lifetime);
+        p = buf + NDISC_RA_HEADER_LEN;
+
+        if (ra->sllao) {
+                p[0] = NDISC_OPT_SLLAO;
+                p[1] = 1;
+                memcpy(p + 2, ra->sllao, 6);
+                p += 8;
+        }
+
+        for (size_t i = 0; i < ra->n_prefixes; i++) {
+                const NdiscPrefixInfo *pi = &ra->prefixes[i];
+
+                p[0] = NDISC_OPT_PREFIX;
+                p[1] = 4;
+                p[2] = pi->prefixlen;
+                p[3] = (uint8_t) ((pi->onlink ? 0x80 : 0) | (pi->autonomous ? 0x40 : 0));
+                put32_at(p + 4, pi->valid_sec);
+                put32_at(p + 8, pi->preferred_sec);
+                memcpy(p + 16, pi->prefix.s6_addr, 16);
+                p += 32;
+        }
+
+        if (ra->n_rdnss > 0) {
+                p[0] = NDISC_OPT_RDNSS;
+                p[1] = (uint8_t) (1 + 2 * ra->n_rdnss);
+                put32_at(p + 4, ra->rdnss_lifetime);
+                for (size_t i = 0; i < ra->n_rdnss; i++)
+                        memcpy(p + 8 + i * 16, ra->rdnss[i].s6_addr, 16);
+        }
+
+        return len;
 }
 
 usec_t ndisc_lifetime_deadline(usec_t now, uint32_t sec) {
