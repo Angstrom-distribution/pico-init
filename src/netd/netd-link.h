@@ -122,6 +122,7 @@ typedef struct LinkRoute {
 #define LINK_RA_ROUTES_MAX 12
 
 typedef struct NdiscLink NdiscLink;
+typedef struct RadvLink RadvLink;
 
 struct Link {
         Netd *netd; /* borrowed */
@@ -218,6 +219,16 @@ struct Link {
         uint8_t ra_secret[16];
         bool ra_accept_ra_done; /* accept_ra=0 written, or the failure reported */
         bool ra_warned_token;   /* a token that cannot be made on this link was reported */
+
+        /* Router advertisements sent on this link, owned; NULL unless
+         * IPv6SendRA= is in effect. */
+        RadvLink *radv;
+        bool radv_warned_ineligible; /* IPv6SendRA= on a link that cannot advertise, said once */
+        /* The forwarding sysctl as netd found it before its first write
+         * (0 or 1), restored when nothing asks for a value any more; -1
+         * while netd has not written it. */
+        int fwd_saved;
+        bool fwd_warned; /* a failed forwarding write, said once */
 
         struct in_addr address;
         unsigned char prefixlen;

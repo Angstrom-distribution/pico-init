@@ -27,6 +27,7 @@
 #include "lldp/lldp-link.h"
 #include "ndisc/ndisc-iid.h"
 #include "ndisc/ndisc-link.h"
+#include "ndisc/radv-link.h"
 #include "netd-network.h"
 #include "netd-resolv.h"
 #include "netd-sntp.h"
@@ -649,6 +650,7 @@ int link_new(Netd *n, const NetdRtnlLink *rl, Link **ret) {
         l->ifname[sizeof(l->ifname) - 1] = '\0';
 
         l->state = LINK_PENDING;
+        l->fwd_saved = -1;
 
         grown = realloc(n->links, (n->n_links + 1) * sizeof(Link *));
         if (!grown) {
@@ -826,6 +828,7 @@ static void link_set_ipv6ll(Link *l, bool removed, const NetdRtnlAddr *a) {
 
 /* Defined with the router advertisement glue below. */
 static void link_ndisc_update_state(Link *l);
+static void link_radv_update_state(Link *l);
 static void link_ra_address_event(Link *l, bool removed, const NetdRtnlAddr *a);
 
 int netd_link_rtnl_addr_handler(void *userdata, bool removed, const NetdRtnlAddr *a) {
@@ -841,8 +844,10 @@ int netd_link_rtnl_addr_handler(void *userdata, bool removed, const NetdRtnlAddr
 
         if (netd_addr_is_link_local(AF_INET6, &a->address)) {
                 link_set_ipv6ll(l, removed, a);
-                if (!n->rtnl_dump_in_progress)
+                if (!n->rtnl_dump_in_progress) {
                         link_ndisc_update_state(l);
+                        link_radv_update_state(l);
+                }
         }
 
         if (!n->rtnl_dump_in_progress)
@@ -1478,6 +1483,8 @@ static void link_stop_dhcp_server(Link *l);
 static void link_sync_lldp(Link *l, const Network *nw);
 static void link_sync_ndisc(Link *l, const Network *nw);
 static void link_stop_ndisc(Link *l);
+static void link_sync_radv(Link *l, const Network *nw);
+static void link_sync_forwarding(Link *l, const Network *nw);
 
 /* --- DHCPv4 client --- */
 
@@ -2069,6 +2076,7 @@ static int link_configure_impl(Link *l) {
         if (!nw) {
                 if (l->state == LINK_CONFIGURING || l->state == LINK_CONFIGURED || l->state == LINK_FAILED) {
                         link_sync_qdisc(l, NULL);
+                        link_sync_forwarding(l, NULL);
                         r = link_deconfigure(l);
                         if (r < 0)
                                 pico_log(PICO_LOG_WARNING,
@@ -2204,6 +2212,7 @@ static int link_configure_impl(Link *l) {
                 link_stop_dhcp_server(l);
 
         link_sync_lldp(l, nw);
+        link_sync_radv(l, nw);
         link_sync_ndisc(l, nw);
 
         l->state = converged ? LINK_CONFIGURED : LINK_CONFIGURING;
@@ -2526,20 +2535,34 @@ static int link_sysctl_ipv6_write(const Link *l, const char *key, const char *va
         return r;
 }
 
-/* Unset IPv6AcceptRA= follows forwarding, as networkd's link_ndisc_enabled():
- * a link that routes does not take routes from advertisements. */
-static bool link_ipv6_forwarding(const Link *l) {
+/* The link's forwarding sysctl: 0, 1, or -errno when it cannot be read. */
+static int link_forwarding_read(const Link *l) {
         char path[sizeof(NETD_SYSCTL_IPV6) + IFNAMSIZ + 32], c = '0';
         FILE *f;
+        int r;
 
         snprintf(path, sizeof(path), NETD_SYSCTL_IPV6 "%s/forwarding", l->ifname);
         f = fopen(path, "re");
         if (!f)
-                return false;
-        if (fread(&c, 1, 1, f) != 1)
-                c = '0';
+                return -errno;
+        r = fread(&c, 1, 1, f) == 1 ? c != '0' : -EIO;
         (void) fclose(f);
-        return c != '0';
+        return r;
+}
+
+/* Unset IPv6AcceptRA= follows forwarding, as networkd's link_ndisc_enabled():
+ * a link that routes does not take routes from advertisements. */
+static bool link_ipv6_forwarding(const Link *l) {
+        return link_forwarding_read(l) > 0;
+}
+
+/* networkd's radv_is_ready_to_configure(): the advertisements carry the
+ * hardware address, so a link without a 6-byte one cannot send them. */
+static bool link_radv_wanted(const Link *l, const Network *nw) {
+        static const uint8_t zero[6] = { 0 };
+
+        return nw && nw->ipv6_send_ra && netd_ipv6_supported() && !(l->flags & IFF_LOOPBACK) &&
+                        (l->flags & IFF_MULTICAST) && l->hw_addr_len == 6 && memcmp(l->hw_addr, zero, 6) != 0;
 }
 
 static bool link_ndisc_wanted(const Link *l, const Network *nw) {
@@ -2548,6 +2571,11 @@ static bool link_ndisc_wanted(const Link *l, const Network *nw) {
 
         if (nw->ipv6_accept_ra >= 0)
                 return nw->ipv6_accept_ra;
+
+        /* As networkd: a link that advertises does not take advertisements
+         * unless asked to, also when the forwarding write failed. */
+        if (link_radv_wanted(l, nw))
+                return false;
 
         return !link_ipv6_forwarding(l);
 }
@@ -3075,6 +3103,181 @@ static void link_sync_ndisc(Link *l, const Network *nw) {
         link_converge_ndisc(l);
 }
 
+/* --- sending router advertisements ---
+ *
+ * radv-link.c sends them; this decides on which links, with what content,
+ * and keeps the forwarding sysctl in line, as networkd does for IPv6SendRA=.
+ */
+
+/*
+ * The kernel answers neighbour solicitations with the router flag only while
+ * forwarding is on, and a host drops a default router whose advertisement
+ * says otherwise (RFC 4861 7.2.5), so an advertising link forwards unless
+ * IPv6Forwarding= says no. netd writes only on a difference: each 0 to 1
+ * makes the kernel purge the advertised default routes of the namespace. The
+ * value netd found is restored when nothing asks for one any more, but not at
+ * exit or when the link goes, where a restarted netd would only write it
+ * again. all/ and default/forwarding are never written.
+ */
+static void link_sync_forwarding(Link *l, const Network *nw) {
+        int want = -1, cur, r;
+
+        if (!netd_ipv6_supported() || (l->flags & IFF_LOOPBACK))
+                return;
+
+        if (nw && nw->ipv6_forwarding >= 0)
+                want = nw->ipv6_forwarding;
+        else if (link_radv_wanted(l, nw))
+                want = 1;
+
+        if (want < 0) {
+                if (l->fwd_saved < 0 || l->netd->objective != NETD_RUNNING)
+                        return;
+                r = link_sysctl_ipv6_write(l, "forwarding", l->fwd_saved ? "1\n" : "0\n");
+                if (r < 0)
+                        pico_log(PICO_LOG_DEBUG,
+                                 "netd: %s: cannot restore IPv6 forwarding: %s",
+                                 l->ifname,
+                                 strerror(-r));
+                l->fwd_saved = -1;
+                return;
+        }
+
+        cur = link_forwarding_read(l);
+        if (cur == want)
+                return;
+
+        r = link_sysctl_ipv6_write(l, "forwarding", want ? "1\n" : "0\n");
+        if (r < 0) {
+                if (!l->fwd_warned)
+                        pico_log(PICO_LOG_WARNING,
+                                 want ? "netd: %s: cannot enable IPv6 forwarding; hosts may stop using this router: %s" :
+                                        "netd: %s: cannot disable IPv6 forwarding: %s",
+                                 l->ifname,
+                                 strerror(-r));
+                l->fwd_warned = true;
+                return;
+        }
+
+        l->fwd_warned = false;
+        if (l->fwd_saved < 0 && cur >= 0)
+                l->fwd_saved = cur;
+
+        /* The purge does not spare the default routes netd took from
+         * advertisements on its links, so they are sent again. */
+        if (want)
+                for (size_t i = 0; i < l->netd->n_links; i++) {
+                        Link *o = l->netd->links[i];
+
+                        if (!o->ndisc)
+                                continue;
+                        for (size_t k = 0; k < o->n_ra_routes; k++)
+                                if (o->ra_routes[k].has_gw)
+                                        o->ra_routes[k].installed = false;
+                        link_converge_ndisc(o);
+                }
+}
+
+static void link_radv_config(const Network *nw, RadvConfig *ret) {
+        memset(ret, 0, sizeof(*ret));
+        ret->router_lifetime_sec = nw->radv_router_lifetime_sec;
+
+        for (size_t i = 0; i < nw->n_ra_prefixes && ret->n_prefixes < RADV_PREFIXES_MAX; i++) {
+                const NetworkRaPrefix *p = &nw->ra_prefixes[i];
+
+                ret->prefixes[ret->n_prefixes++] = (NdiscPrefixInfo){
+                        .prefix = p->prefix,
+                        .prefixlen = p->prefixlen,
+                        .onlink = p->onlink,
+                        .autonomous = p->autonomous,
+                        .valid_sec = p->valid_sec,
+                        .preferred_sec = p->preferred_sec,
+                };
+        }
+
+        if (!nw->radv_emit_dns)
+                return;
+
+        /* DNS=, else the IPv6 servers of [Network] DNS= that a host on the
+         * link can use. */
+        for (size_t i = 0; i < nw->n_radv_dns && ret->n_dns < RADV_DNS_MAX; i++)
+                ret->dns[ret->n_dns++] = nw->radv_dns[i];
+
+        for (size_t i = 0; nw->n_radv_dns == 0 && i < nw->n_dns && ret->n_dns < RADV_DNS_MAX; i++) {
+                const NetworkDns *d = &nw->dns[i];
+
+                if (d->family != AF_INET6 || netd_addr_is_null(AF_INET6, &d->address) ||
+                    netd_addr_is_link_local(AF_INET6, &d->address) ||
+                    netd_addr_is_loopback(AF_INET6, &d->address))
+                        continue;
+                ret->dns[ret->n_dns++] = d->address.in6;
+        }
+
+        if (ret->n_dns > 0)
+                ret->dns_lifetime_sec = NETWORK_RADV_DNS_LIFETIME;
+}
+
+static void link_radv_update_state(Link *l) {
+        if (l->radv)
+                radv_link_set_state(l->radv, link_carrier(l), l->ipv6ll_ready ? &l->ipv6ll.in6 : NULL);
+}
+
+/* Sends the final advertisement, then queues the object for release (see link_release_dhcp_object()). */
+static void link_stop_radv(Link *l) {
+        RadvLink *e = l->radv;
+
+        if (!e)
+                return;
+
+        radv_link_stop(e);
+        l->radv = NULL;
+        link_release_dhcp_object(l, e, radv_link_free_void, "router advertisement sender");
+}
+
+/* Brings the sender in line with IPv6SendRA=. Failure leaves advertisements
+ * off on this link and never fails it. */
+static void link_sync_radv(Link *l, const Network *nw) {
+        RadvConfig cfg;
+        int r;
+
+        link_sync_forwarding(l, nw);
+
+        if (!link_radv_wanted(l, nw)) {
+                if (nw && nw->ipv6_send_ra && !l->radv_warned_ineligible)
+                        pico_log(PICO_LOG_INFO,
+                                 "netd: %s: IPv6SendRA= needs a multicast link with a 6-byte hardware address, not sending router advertisements",
+                                 l->ifname);
+                l->radv_warned_ineligible = nw && nw->ipv6_send_ra;
+                link_stop_radv(l);
+                return;
+        }
+
+        if (!l->radv) {
+                r = radv_link_new(l->netd, l->ifindex, l->ifname, &l->radv);
+                if (r < 0) {
+                        pico_log(PICO_LOG_WARNING,
+                                 "netd: %s: router advertisement sender: %s",
+                                 l->ifname,
+                                 strerror(-r));
+                        return;
+                }
+        }
+
+        r = radv_link_start(l->radv, l->hw_addr, l->hw_addr_len);
+        if (r < 0) {
+                pico_log(PICO_LOG_WARNING,
+                         "netd: %s: router advertisement sender: cannot start: %s",
+                         l->ifname,
+                         strerror(-r));
+                link_stop_radv(l);
+                return;
+        }
+
+        link_radv_config(nw, &cfg);
+        radv_link_set_config(l->radv, &cfg);
+        link_radv_update_state(l);
+}
+
 int link_deconfigure(Link *l) {
         if (!l)
                 return -EINVAL;
@@ -3089,6 +3292,7 @@ int link_deconfigure(Link *l) {
         link_stop_dhcp_client(l);
         link_stop_dhcp_server(l);
         link_stop_lldp(l);
+        link_stop_radv(l);
         link_stop_ndisc(l);
 
         return link_teardown_kernel_state(l);
