@@ -1,3 +1,33 @@
+# CHANGES WITH 0.5.5:
+
+##        netd:
+
+        * netd sends IPv6 router advertisements. IPv6SendRA=, [IPv6SendRA]
+          and [IPv6Prefix] are read as systemd-networkd reads them, for the
+          keys docs/NETD.md lists; advertisements are sent periodically and on
+          solicitation, with a zero router lifetime when the link or netd
+          stops.
+
+        * IPv6Forwarding= sets the forwarding sysctl of a link.
+
+##        devd:
+
+        * RUN+= commands past 16 running children are queued instead of
+          dropped, so a coldplug no longer loses modprobes. Commands of one
+          device run one after another, and udevadm settle waits for queued
+          commands.
+
+##        PID 1 and unit files:
+
+        * pico-modules-load mounts configfs after loading modules, so
+          /sys/kernel/config works when configfs is a module.
+
+        * pico-modules-load no longer fails for a module the kernel lacks.
+
+##        Contributions from:
+
+        Koen Kooi
+
 # CHANGES WITH 0.5.4:
 
 ##        PID 1:
