@@ -16,6 +16,10 @@
  * The helper is a shell script written by the test rather than a real tool: it
  * records its argv[1] and one inherited environment variable, which is exactly
  * what `usb_modeswitch '/%k'` consumes and no more.
+ *
+ * The queue cases fill the child table with slow children and check that what
+ * is submitted past it all runs, each device's commands one after another in
+ * submission order, from copies the submitter was free to overwrite.
  */
 
 #include <errno.h>
@@ -149,7 +153,7 @@ static void test_run_end_to_end(void) {
         devd_run_init(&run);
         ASSERT_EQ_INT(devd_run_set_helper_dir(&run, root), 0);
 
-        ASSERT_TRUE(devd_run_spawn(&run, res.runs[0], env) > 0);
+        ASSERT_EQ_INT(devd_run_submit(&run, USB_DEV, res.runs[0], env), 0);
 
         /* Still running, and devd is not waiting for it: that is the point. */
         ASSERT_EQ_INT(devd_run_pending(&run), 1);
@@ -166,6 +170,7 @@ static void test_run_end_to_end(void) {
          * device's own properties. */
         ASSERT_STREQ(read_all(out), "/1-1|" USB_DEV "|exported");
 
+        devd_run_done(&run);
         pico_strv_free(env);
         free(d);
         devd_ruleset_free(rs);
@@ -187,7 +192,7 @@ static void test_absolute_path_and_failure(void) {
 
         /* An absolute path is used as it stands -- the helper directory is
          * still the default and is not consulted. */
-        ASSERT_TRUE(devd_run_spawn(&run, cmd, NULL) > 0);
+        ASSERT_EQ_INT(devd_run_submit(&run, NULL, cmd, NULL), 0);
         drain(&run, 5000);
         ASSERT_EQ_INT(run.n_reaped, 1);
         ASSERT_EQ_INT(run.n_failed, 1);
@@ -196,47 +201,307 @@ static void test_absolute_path_and_failure(void) {
          * child, not a failed fork in the daemon: devd hears about it as an
          * ordinary non-zero exit and carries on. */
         ASSERT_EQ_INT(devd_run_set_helper_dir(&run, root), 0);
-        ASSERT_TRUE(devd_run_spawn(&run, "there-is-no-such-tool", NULL) > 0);
+        ASSERT_EQ_INT(devd_run_submit(&run, NULL, "there-is-no-such-tool", NULL), 0);
         drain(&run, 5000);
         ASSERT_EQ_INT(run.n_reaped, 2);
         ASSERT_EQ_INT(run.n_failed, 2);
+
+        /* A command that does not split is refused at submit, not queued. */
+        ASSERT_EQ_INT(devd_run_submit(&run, NULL, "tool 'unterminated", NULL), -EINVAL);
+        ASSERT_EQ_INT(devd_run_submit(&run, NULL, "   ", NULL), -EINVAL);
+        ASSERT_EQ_INT(devd_run_pending(&run), 0);
+
+        devd_run_done(&run);
 
         test_rm_rf(root);
         free(root);
 }
 
+/* A distinct DEVPATH per call, for commands that must not wait on each other. */
+static const char *devpath_n(char *buf, size_t size, const char *stem, int n) {
+        ASSERT_TRUE((size_t) snprintf(buf, size, "/devices/test/%s%d", stem, n) < size);
+        return buf;
+}
+
+/* Fill every child slot with a child that sleeps `seconds`, one per device. */
+static void fill_slots(DevdRun *run, int seconds) {
+        static char * const env[] = { (char *) "PATH=/usr/sbin:/usr/bin:/sbin:/bin", NULL };
+
+        char cmd[32], dev[64];
+
+        ASSERT_TRUE((size_t) snprintf(cmd, sizeof(cmd), "slow.sh %d", seconds) < sizeof(cmd));
+
+        for (int i = 0; i < DEVD_RUN_CHILDREN_MAX; i++)
+                ASSERT_EQ_INT(devd_run_submit(run, devpath_n(dev, sizeof(dev), "slow", i), cmd, env), 0);
+
+        ASSERT_EQ_INT(run->n_children, DEVD_RUN_CHILDREN_MAX);
+        ASSERT_EQ_INT(devd_run_queued(run), 0);
+}
+
+static void write_helpers(const char *root) {
+        write_script(root, "slow.sh", "#!/bin/sh\nsleep \"$1\"\n");
+
+        /* rec.sh FILE TAG [SECONDS]: append TAG to FILE, after sleeping. */
+        write_script(root, "rec.sh", "#!/bin/sh\n[ -n \"$3\" ] && sleep \"$3\"\necho \"$2\" >> \"$1\"\n");
+}
+
+/*
+ * The cap is still a policy -- a card reader full of partitions must not fork
+ * a helper per partition faster than any of them finish -- but a command past
+ * it now waits instead of being lost.
+ */
 static void test_concurrency_cap(void) {
         static char * const env[] = { (char *) "PATH=/usr/sbin:/usr/bin:/sbin:/bin", NULL };
 
-        char *root = test_tmpdir_new();
+        char *root = test_tmpdir_new(), out[PATH_MAX], cmd[PATH_MAX + 32];
         DevdRun run;
 
         ASSERT_TRUE(root != NULL);
-
-        /* Long enough that all of them are still running when the cap is
-         * tested, short enough that the suite does not notice. */
-        write_script(root, "slow.sh", "#!/bin/sh\nsleep 1\n");
+        write_helpers(root);
+        ASSERT_TRUE((size_t) snprintf(out, sizeof(out), "%s/late", root) < sizeof(out));
 
         devd_run_init(&run);
         ASSERT_EQ_INT(devd_run_set_helper_dir(&run, root), 0);
 
-        for (int i = 0; i < DEVD_RUN_CHILDREN_MAX; i++)
-                ASSERT_TRUE(devd_run_spawn(&run, "slow.sh", env) > 0);
+        fill_slots(&run, 1);
 
-        /* The cap is a policy, not just an array bound: a card reader full of
-         * partitions must not be able to fork a helper per partition faster
-         * than any of them finish. */
-        ASSERT_EQ_INT(devd_run_spawn(&run, "slow.sh", env), -EAGAIN);
-        ASSERT_EQ_INT(devd_run_pending(&run), DEVD_RUN_CHILDREN_MAX);
+        ASSERT_TRUE((size_t) snprintf(cmd, sizeof(cmd), "rec.sh %s ran", out) < sizeof(cmd));
+        ASSERT_EQ_INT(devd_run_submit(&run, "/devices/test/late", cmd, env), 0);
+        ASSERT_EQ_INT(run.n_children, DEVD_RUN_CHILDREN_MAX);
+        ASSERT_EQ_INT(devd_run_queued(&run), 1);
+        ASSERT_EQ_INT(devd_run_pending(&run), DEVD_RUN_CHILDREN_MAX + 1);
 
         drain(&run, 10000);
         ASSERT_EQ_INT(devd_run_pending(&run), 0);
-        ASSERT_EQ_INT(run.n_reaped, DEVD_RUN_CHILDREN_MAX);
+        ASSERT_EQ_INT(run.n_started, DEVD_RUN_CHILDREN_MAX + 1);
+        ASSERT_EQ_INT(run.n_reaped, DEVD_RUN_CHILDREN_MAX + 1);
+        ASSERT_EQ_INT(run.n_dropped, 0);
+        ASSERT_STREQ(read_all(out), "ran");
 
-        /* And once they are gone there is room again. */
-        ASSERT_TRUE(devd_run_spawn(&run, "slow.sh", env) > 0);
+        devd_run_done(&run);
+        test_rm_rf(root);
+        free(root);
+}
+
+/*
+ * More than DEVD_RUN_CHILDREN_MAX commands past a full table, interleaved over
+ * three devices the way a coldplug walk interleaves them: every one runs, and
+ * each device's run in the order submitted. The commands of one device do not
+ * overlap, so the order in its file is the order they ran in, not only the
+ * order they were forked in.
+ */
+#define QUEUE_DEVICES 3
+#define QUEUE_PER_DEVICE 8
+
+static void test_queue_past_cap_in_order(void) {
+        static char * const env[] = { (char *) "PATH=/usr/sbin:/usr/bin:/sbin:/bin", NULL };
+
+        char *root = test_tmpdir_new(), out[QUEUE_DEVICES][PATH_MAX], cmd[PATH_MAX + 32], dev[64];
+        char want[128];
+        size_t len = 0;
+        DevdRun run;
+
+        ASSERT_TRUE(root != NULL);
+        write_helpers(root);
+
+        for (int d = 0; d < QUEUE_DEVICES; d++)
+                ASSERT_TRUE((size_t) snprintf(out[d], sizeof(out[d]), "%s/dev%d", root, d) < sizeof(out[d]));
+
+        devd_run_init(&run);
+        ASSERT_EQ_INT(devd_run_set_helper_dir(&run, root), 0);
+
+        fill_slots(&run, 1);
+
+        for (int i = 0; i < QUEUE_PER_DEVICE; i++)
+                for (int d = 0; d < QUEUE_DEVICES; d++) {
+                        ASSERT_TRUE((size_t) snprintf(cmd, sizeof(cmd), "rec.sh %s %d", out[d], i) <
+                                    sizeof(cmd));
+                        ASSERT_EQ_INT(devd_run_submit(&run, devpath_n(dev, sizeof(dev), "q", d), cmd, env), 0);
+                }
+
+        ASSERT_EQ_INT(devd_run_queued(&run), QUEUE_DEVICES * QUEUE_PER_DEVICE);
+        ASSERT_EQ_INT(devd_run_pending(&run), DEVD_RUN_CHILDREN_MAX + QUEUE_DEVICES * QUEUE_PER_DEVICE);
+
+        drain(&run, 20000);
+        ASSERT_EQ_INT(devd_run_pending(&run), 0);
+        ASSERT_EQ_INT(run.n_started, DEVD_RUN_CHILDREN_MAX + QUEUE_DEVICES * QUEUE_PER_DEVICE);
+        ASSERT_EQ_INT(run.n_reaped, DEVD_RUN_CHILDREN_MAX + QUEUE_DEVICES * QUEUE_PER_DEVICE);
+        ASSERT_EQ_INT(run.n_failed, 0);
+        ASSERT_EQ_INT(run.n_dropped, 0);
+
+        for (int i = 0; i < QUEUE_PER_DEVICE; i++)
+                len += (size_t) snprintf(want + len, sizeof(want) - len, i ? "\n%d" : "%d", i);
+
+        for (int d = 0; d < QUEUE_DEVICES; d++)
+                ASSERT_STREQ(read_all(out[d]), want);
+
+        devd_run_done(&run);
+        test_rm_rf(root);
+        free(root);
+}
+
+/*
+ * Order per device with free slots: the second command of a device waits for
+ * the first to exit even though it would start at once for any other device,
+ * which is what keeps a remove's RUN+= behind its add's and the second RUN+=
+ * of one event behind the first.
+ */
+static void test_order_per_device(void) {
+        static char * const env[] = { (char *) "PATH=/usr/sbin:/usr/bin:/sbin:/bin", NULL };
+
+        char *root = test_tmpdir_new(), out[PATH_MAX], other[PATH_MAX], cmd[PATH_MAX + 32];
+        DevdRun run;
+
+        ASSERT_TRUE(root != NULL);
+        write_helpers(root);
+        ASSERT_TRUE((size_t) snprintf(out, sizeof(out), "%s/order", root) < sizeof(out));
+        ASSERT_TRUE((size_t) snprintf(other, sizeof(other), "%s/other", root) < sizeof(other));
+
+        devd_run_init(&run);
+        ASSERT_EQ_INT(devd_run_set_helper_dir(&run, root), 0);
+
+        ASSERT_TRUE((size_t) snprintf(cmd, sizeof(cmd), "rec.sh %s first 1", out) < sizeof(cmd));
+        ASSERT_EQ_INT(devd_run_submit(&run, USB_DEV, cmd, env), 0);
+        ASSERT_TRUE((size_t) snprintf(cmd, sizeof(cmd), "rec.sh %s second", out) < sizeof(cmd));
+        ASSERT_EQ_INT(devd_run_submit(&run, USB_DEV, cmd, env), 0);
+
+        /* Another device is not held up by it. */
+        ASSERT_TRUE((size_t) snprintf(cmd, sizeof(cmd), "rec.sh %s other", other) < sizeof(cmd));
+        ASSERT_EQ_INT(devd_run_submit(&run, "/devices/test/other", cmd, env), 0);
+
+        ASSERT_EQ_INT(run.n_children, 2);
+        ASSERT_EQ_INT(devd_run_queued(&run), 1);
+
         drain(&run, 10000);
+        ASSERT_EQ_INT(devd_run_pending(&run), 0);
+        ASSERT_EQ_INT(run.n_failed, 0);
+        ASSERT_STREQ(read_all(out), "first\nsecond");
+        ASSERT_STREQ(read_all(other), "other");
 
+        devd_run_done(&run);
+        test_rm_rf(root);
+        free(root);
+}
+
+/* A queued command runs from devd's copy: the submitter's command buffer and
+ * environment (devd_rules_react() frees its own straight away) can change. */
+static void test_queue_owns_copies(void) {
+        char *root = test_tmpdir_new(), out[PATH_MAX], cmd[PATH_MAX + 32], tag[32], outvar[PATH_MAX + 16];
+        char *env[] = { tag, outvar, NULL };
+        DevdRun run;
+
+        ASSERT_TRUE(root != NULL);
+        write_helpers(root);
+        write_script(root,
+                     "tag.sh",
+                     "#!/bin/sh\nprintf '%s|%s' \"$1\" \"$PICO_TEST_TAG\" > \"$PICO_TEST_OUT\"\n");
+        ASSERT_TRUE((size_t) snprintf(out, sizeof(out), "%s/tag", root) < sizeof(out));
+        ASSERT_TRUE((size_t) snprintf(outvar, sizeof(outvar), "PICO_TEST_OUT=%s", out) < sizeof(outvar));
+
+        devd_run_init(&run);
+        ASSERT_EQ_INT(devd_run_set_helper_dir(&run, root), 0);
+
+        fill_slots(&run, 1);
+
+        (void) snprintf(tag, sizeof(tag), "PICO_TEST_TAG=queued");
+        (void) snprintf(cmd, sizeof(cmd), "tag.sh original");
+        ASSERT_EQ_INT(devd_run_submit(&run, USB_DEV, cmd, env), 0);
+        ASSERT_EQ_INT(devd_run_queued(&run), 1);
+
+        (void) snprintf(tag, sizeof(tag), "PICO_TEST_TAG=changed");
+        (void) snprintf(cmd, sizeof(cmd), "tag.sh changed");
+        env[1] = NULL;
+
+        drain(&run, 10000);
+        ASSERT_EQ_INT(devd_run_pending(&run), 0);
+        ASSERT_EQ_INT(run.n_failed, 0);
+        ASSERT_STREQ(read_all(out), "original|queued");
+
+        devd_run_done(&run);
+        test_rm_rf(root);
+        free(root);
+}
+
+/*
+ * The bounds: past DEVD_RUN_QUEUE_MAX commands or DEVD_RUN_QUEUE_BYTES_MAX
+ * bytes a command is refused with -ENOBUFS and counted, one bigger than the
+ * whole queue with -E2BIG; devd_run_done() counts what never started.
+ */
+static void test_queue_bounds(void) {
+        static char * const env[] = { (char *) "PATH=/usr/sbin:/usr/bin:/sbin:/bin", NULL };
+
+        size_t big_len = DEVD_RUN_QUEUE_BYTES_MAX / 4 - 1024;
+        char *root = test_tmpdir_new(), dev[64], *big, *huge;
+        char *big_env[2] = { NULL, NULL };
+        DevdRun run;
+
+        ASSERT_TRUE(root != NULL);
+        write_helpers(root);
+
+        devd_run_init(&run);
+        ASSERT_EQ_INT(devd_run_set_helper_dir(&run, root), 0);
+
+        fill_slots(&run, 2);
+
+        for (int i = 0; i < DEVD_RUN_QUEUE_MAX; i++)
+                ASSERT_EQ_INT(devd_run_submit(&run, devpath_n(dev, sizeof(dev), "b", i), "slow.sh 0", env), 0);
+
+        ASSERT_EQ_INT(devd_run_queued(&run), DEVD_RUN_QUEUE_MAX);
+        ASSERT_EQ_INT(devd_run_submit(&run, "/devices/test/over", "slow.sh 0", env), -ENOBUFS);
+        ASSERT_EQ_INT(devd_run_submit(&run, "/devices/test/over", "slow.sh 0", env), -ENOBUFS);
+        ASSERT_EQ_INT(run.n_dropped, 2);
+        ASSERT_EQ_INT(devd_run_queued(&run), DEVD_RUN_QUEUE_MAX);
+
+        /* Shutdown: queued commands are dropped and counted, children left. */
+        devd_run_done(&run);
+        ASSERT_EQ_INT(devd_run_queued(&run), 0);
+        ASSERT_EQ_INT(run.n_dropped, 2 + DEVD_RUN_QUEUE_MAX);
+        ASSERT_EQ_INT(run.n_children, DEVD_RUN_CHILDREN_MAX);
+        ASSERT_EQ_INT(run.n_started, DEVD_RUN_CHILDREN_MAX);
+
+        drain(&run, 10000);
+        ASSERT_EQ_INT(devd_run_pending(&run), 0);
+
+        /* Bytes: four environments of a quarter of the cap fit, a fifth does
+         * not, and one larger than the whole cap never could. */
+        big = malloc(big_len + 1);
+        huge = malloc(DEVD_RUN_QUEUE_BYTES_MAX + 16);
+        ASSERT_TRUE(big && huge);
+        memset(big, 'x', big_len);
+        memcpy(big, "BIG=", 4);
+        big[big_len] = '\0';
+        memset(huge, 'x', DEVD_RUN_QUEUE_BYTES_MAX + 15);
+        memcpy(huge, "BIG=", 4);
+        huge[DEVD_RUN_QUEUE_BYTES_MAX + 15] = '\0';
+
+        devd_run_init(&run);
+        ASSERT_EQ_INT(devd_run_set_helper_dir(&run, root), 0);
+        fill_slots(&run, 1);
+
+        big_env[0] = big;
+        for (int i = 0; i < 4; i++)
+                ASSERT_EQ_INT(devd_run_submit(&run, devpath_n(dev, sizeof(dev), "big", i), "slow.sh 0", big_env),
+                              0);
+
+        ASSERT_EQ_INT(devd_run_submit(&run, "/devices/test/big4", "slow.sh 0", big_env), -ENOBUFS);
+
+        big_env[0] = huge;
+        ASSERT_EQ_INT(devd_run_submit(&run, "/devices/test/huge", "slow.sh 0", big_env), -E2BIG);
+        ASSERT_EQ_INT(devd_run_queued(&run), 4);
+        ASSERT_EQ_INT(run.n_dropped, 2);
+
+        /* Room again once they have run. */
+        drain(&run, 10000);
+        ASSERT_EQ_INT(devd_run_pending(&run), 0);
+        ASSERT_EQ_INT(run.n_started, DEVD_RUN_CHILDREN_MAX + 4);
+        ASSERT_EQ_INT(run.queued_bytes, 0);
+        ASSERT_EQ_INT(devd_run_submit(&run, "/devices/test/big4", "slow.sh 0", env), 0);
+        drain(&run, 10000);
+        ASSERT_EQ_INT(run.n_failed, 0);
+
+        devd_run_done(&run);
+        free(big);
+        free(huge);
         test_rm_rf(root);
         free(root);
 }
@@ -246,6 +511,10 @@ int main(void) {
         test_run_end_to_end();
         test_absolute_path_and_failure();
         test_concurrency_cap();
+        test_queue_past_cap_in_order();
+        test_order_per_device();
+        test_queue_owns_copies();
+        test_queue_bounds();
 
         return 0;
 }

@@ -7,6 +7,7 @@
 #include <errno.h>
 #include <limits.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 #include "../util.h"
@@ -17,7 +18,7 @@
 #define MODPROBE_PATH "/sbin/modprobe"
 
 /* Long enough for any real MODALIAS (devd-match.c's own "several hundred
- * bytes" note); devd_run_spawn()'s own DEVD_RUN_ARG_MAX (192) is the real
+ * bytes" note); devd_run_submit()'s own DEVD_RUN_ARG_MAX (192) is the real
  * ceiling an overlong one is clamped against -- see spawn_modprobe(). */
 #define MODALIAS_BUF_MAX 256
 
@@ -41,7 +42,9 @@ static const char *uevent_modalias(const DevdUevent *u, char *buf, size_t bufsiz
         return NULL;
 }
 
-static void spawn_modprobe(Devd *d, const char *alias) {
+/* `devpath` orders the modprobe with the device's RUN+= commands; see
+ * devd-run.h. */
+static void spawn_modprobe(Devd *d, const char *devpath, const char *alias) {
         char cmd[sizeof(MODPROBE_PATH) + MODALIAS_BUF_MAX];
         int r;
 
@@ -50,12 +53,11 @@ static void spawn_modprobe(Devd *d, const char *alias) {
                 return;
         }
 
-        /* devd_run_spawn() itself logs and returns -EINVAL if `alias` still
-         * does not fit inside its own DEVD_RUN_ARG_MAX once split -- nothing
-         * further to do here either way, same best-effort discipline every
-         * other RUN+= caller already has. */
-        r = devd_run_spawn(&d->run, cmd, NULL);
-        if (r < 0 && r != -EAGAIN)
+        /* Best-effort like every RUN+= caller. A full queue is already logged
+         * by devd-run.c; an alias that does not split within DEVD_RUN_ARG_MAX
+         * is not. */
+        r = devd_run_submit(&d->run, devpath, cmd, NULL);
+        if (r < 0 && r != -ENOBUFS)
                 pico_log(PICO_LOG_DEBUG, "devd: modprobe %s: %s", alias, strerror(-r));
 }
 
@@ -68,7 +70,7 @@ void devd_modalias_autoload_uevent(Devd *d, const DevdUevent *u) {
 
         alias = uevent_modalias(u, buf, sizeof(buf));
         if (alias)
-                spawn_modprobe(d, alias);
+                spawn_modprobe(d, u->devpath, alias);
 }
 
 void devd_coldplug_modalias(Devd *d) {
@@ -103,7 +105,9 @@ void devd_coldplug_modalias(Devd *d) {
                         continue;
 
                 while ((de = readdir(dd))) {
-                        char path[PATH_MAX], alias[MODALIAS_BUF_MAX];
+                        char path[PATH_MAX], real[PATH_MAX], alias[MODALIAS_BUF_MAX];
+                        size_t root_len = strlen(d->sys_root);
+                        const char *devpath = NULL;
                         FILE *f;
 
                         if (de->d_name[0] == '.')
@@ -117,10 +121,16 @@ void devd_coldplug_modalias(Devd *d) {
                         if (!f)
                                 continue; /* no modalias attribute: not every device has one */
 
+                        /* The DEVPATH a live uevent for this device carries,
+                         * so the two are ordered as one device. */
+                        if ((size_t) snprintf(path, sizeof(path), "%s/%s", devdir, de->d_name) < sizeof(path) &&
+                            realpath(path, real) && strncmp(real, d->sys_root, root_len) == 0)
+                                devpath = real + root_len;
+
                         if (fgets(alias, sizeof(alias), f)) {
                                 alias[strcspn(alias, "\n")] = '\0';
                                 if (alias[0] != '\0')
-                                        spawn_modprobe(d, alias);
+                                        spawn_modprobe(d, devpath, alias);
                         }
 
                         fclose(f);
