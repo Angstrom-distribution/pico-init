@@ -205,8 +205,9 @@ For an `add` uevent with a `MODALIAS` property, and at coldplug for every
 as a child process. It does not track what is already loaded and relies on
 modprobe doing nothing for an already-loaded or built-in module. The call is
 independent of the rules: it happens with no rules files installed. The
-child is not waited for; at most 16 children run at once and further
-requests are dropped.
+child is not waited for. It is started and queued like a `RUN` command, under
+the device's `DEVPATH`, so it runs after the `RUN` commands of the same
+event; see [RUN](#run).
 
 ## Input devices
 
@@ -398,8 +399,30 @@ in `/usr/lib/udev`. The child gets the device's non-private properties as its
 environment, with `ACTION`, `DEVPATH` and `SUBSYSTEM` added if missing and a
 `PATH`, and has its signal mask reset and stdin redirected. devd never waits
 for a child; exited children are collected on `SIGCHLD` and failures are
-logged. At most 16 children run at once, up to 8 `RUN` entries per device and
-16 arguments per command; excess is dropped with a warning.
+logged. Up to 8 `RUN` entries per device and 16 arguments per command are
+taken; excess is dropped with a warning.
+
+Commands are ordered per device, by `DEVPATH`: a command starts only after
+every earlier command for the same device has exited. The `RUN` entries of
+one event therefore run one after another in rule order, and the commands of
+a later event of a device (a `remove` after an `add`) wait for those of the
+earlier one, as with udev. Commands for different devices run in parallel.
+The coldplug `modprobe` of a device and the commands of its coldplug rules
+walk share its `DEVPATH` and are ordered the same way.
+
+At most 16 children run at once. A command that has to wait for a free slot
+or for its device is queued with its own copy of the command and environment
+and started when a child exits. The queue holds up to 1024 commands and
+512 KiB; enough for a coldplug of a few hundred devices with a `modprobe`
+each. A command past either bound is refused: the first refusal is logged
+with the command and the device, and a count of the refused commands is
+logged once the queue has room again. A command that is not started because
+`fork()` fails stays queued while another child runs, and is dropped with a
+warning when none does.
+
+A command that does not exit holds back the later commands of its device
+for as long as it runs. Commands still queued when devd exits are not
+started; their number is logged. Running children are left running.
 
 ### Rules that are skipped
 
@@ -439,7 +462,8 @@ devd publishes the kernel's own event counter as well:
 
 After every pass of its event loop, and at the end of startup, devd reads
 `/sys/kernel/uevent_seqnum`, then reads its socket until it is empty. If no
-settle window is open and no `RUN+=` or `modprobe` child is still running,
+settle window is open and no `RUN+=` or `modprobe` command is still running
+or queued,
 it writes the counter it read to `/run/devd/seqnum` (replacing the file
 atomically) and removes `/run/udev/queue`; otherwise it creates
 `/run/udev/queue`. Every event numbered up to the published value has
@@ -462,8 +486,9 @@ there is nothing to wait for, and settle exits 0. For any other caller
 udevd's settle fails with "systemd-udevd is not running." when
 `/run/udev/control` is missing. devd's settle exits 0 for every caller.
 
-A `RUN+=` program that does not exit keeps devd busy, and settle then waits
-for its timeout. udevd kills such a program after its event timeout; devd
+A `RUN+=` program that does not exit keeps devd busy, together with the
+commands queued behind it for its device, and settle then waits for its
+timeout. udevd kills such a program after its event timeout; devd
 does not.
 
 `/run/udev/queue` is also what libudev's `udev_queue_*` calls read, see
