@@ -515,6 +515,10 @@ netd_tests = [
   # Router advertisements end to end through an in-process netd. It waits
   # out real lifetimes, about 40 s, so it has its own timeout below.
   'test-netd-ra',
+  # IPv6SendRA= end to end: an in-process netd advertising to the kernel of
+  # the peer acting as a host. It waits out the 3 s minimum between
+  # advertisements several times, so it has its own timeout below.
+  'test-netd-ra-send',
   # --help, --version and refused arguments.
   'test-netd-opts',
 ]
@@ -527,7 +531,7 @@ foreach t : netd_tests
     link_with: [netd_core, pico_init_core],
   )
   timeout = 30
-  if t == 'test-netd-ra'
+  if t == 'test-netd-ra' or t == 'test-netd-ra-send'
     timeout = 120
   elif t == 'test-netd-radv-link'
     timeout = 90
