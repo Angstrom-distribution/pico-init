@@ -24,8 +24,8 @@ typedef struct DevdUevent DevdUevent;
 
 /*
  * Live hotplug: an ADD action carrying a MODALIAS property. No-op for any
- * other action, or a uevent with no MODALIAS. Fire-and-forget through the
- * same DevdRun child table RUN+= actions already use -- never blocks the
+ * other action, or a uevent with no MODALIAS. Submitted to the same DevdRun
+ * queue RUN+= commands use, under the uevent's DEVPATH -- never blocks the
  * event loop.
  */
 void devd_modalias_autoload_uevent(Devd *d, const DevdUevent *u);

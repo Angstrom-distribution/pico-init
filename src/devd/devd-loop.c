@@ -178,8 +178,11 @@ Devd *devd_free(Devd *d) {
          * left mounted: devd stopping is not the device going away, and killing
          * a usb_modeswitch halfway through a control transfer is how a modem
          * ends up in neither mode. They are reparented to PID 1, which reaps
-         * them; devd's own next start starts from an empty table.
+         * them; devd's own next start starts from an empty table. Commands
+         * still queued are dropped with a warning: nothing is left to start
+         * them within the child cap.
          */
+        devd_run_done(&d->run);
         d->rules = devd_ruleset_free(d->rules);
         free(d->rule_device);
         free(d->mounts);
@@ -424,8 +427,10 @@ static void devd_rules_react(Devd *d, DevdRuleDevice *dev) {
         if (devd_rules_environment(dev, &env) < 0)
                 return;
 
+        /* Submitted in rule order under the device's DEVPATH, so they run one
+         * after another and after the commands of its earlier events. */
         for (size_t i = 0; i < res.n_runs; i++)
-                (void) devd_run_spawn(&d->run, res.runs[i], env);
+                (void) devd_run_submit(&d->run, dev->devpath, res.runs[i], env);
 
         pico_strv_free(env);
 }
@@ -1240,6 +1245,12 @@ void devd_queue_update(Devd *d) {
 
         if (!d)
                 return;
+
+        /* A submit that found the child table full may have reaped children
+         * outside the SIGCHLD path without starting what their devices had
+         * queued next; this starts it. One non-blocking waitpid(). */
+        if (devd_run_queued(&d->run) > 0)
+                (void) devd_run_reap(&d->run);
 
         if ((size_t) snprintf(path, sizeof(path), "%s/%s", d->sys_root, DEVD_KERNEL_SEQNUM_FILE) >=
             sizeof(path))
