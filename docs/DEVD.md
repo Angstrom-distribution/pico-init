@@ -416,9 +416,10 @@ and started when a child exits. The queue holds up to 1024 commands and
 512 KiB; enough for a coldplug of a few hundred devices with a `modprobe`
 each. A command past either bound is refused: the first refusal is logged
 with the command and the device, and a count of the refused commands is
-logged once the queue has room again. A command that is not started because
-`fork()` fails stays queued while another child runs, and is dropped with a
-warning when none does.
+logged once a queued command has left the queue. A command that is not started
+because `fork()` fails stays queued while another child runs and is tried
+again when a child exits or after 250 ms, whichever comes first; with no
+child running it is dropped with a warning.
 
 A command that does not exit holds back the later commands of its device
 for as long as it runs. Commands still queued when devd exits are not
