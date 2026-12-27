@@ -5,7 +5,10 @@
  * The router advertisement parser and the router solicitation builder
  * against fixed bytes, the rejection rules for malformed options, a
  * truncation and mutation run over a full advertisement, and the lifetime
- * arithmetic of RFC 4862 5.5.3.
+ * arithmetic of RFC 4862 5.5.3. The router side: the advertisement builder
+ * against bytes written out by hand from RFC 4861 4.2/4.6.2 and RFC 8106
+ * 5.1, read back through the parser, and the solicitation check with its own
+ * truncation and mutation run.
  */
 
 #include <errno.h>
@@ -598,6 +601,254 @@ static void test_lifetimes(void) {
         ASSERT_TRUE(ndisc_slaac_valid_until(now, NDISC_LIFETIME_INFINITE, now + hour) == USEC_INFINITY);
 }
 
+/* Hex digits, spaces ignored, into `out`; the byte count. */
+static size_t unhex(const char *hex, uint8_t *out, size_t size) {
+        size_t n = 0;
+        int hi = -1;
+
+        for (; *hex; hex++) {
+                int v;
+
+                if (*hex == ' ')
+                        continue;
+                v = *hex <= '9' ? *hex - '0' : *hex - 'a' + 10;
+                ASSERT_TRUE(v >= 0 && v < 16);
+                if (hi < 0) {
+                        hi = v;
+                        continue;
+                }
+                ASSERT_TRUE(n < size);
+                out[n++] = (uint8_t) (hi << 4 | v);
+                hi = -1;
+        }
+
+        ASSERT_TRUE(hi < 0);
+        return n;
+}
+
+static void set_prefix(
+                NdiscPrefixInfo *p, unsigned b5, uint8_t len, bool l, bool a, uint32_t valid, uint32_t pref) {
+        memset(p, 0, sizeof(*p));
+        p->prefix.s6_addr[0] = 0x20;
+        p->prefix.s6_addr[1] = 0x01;
+        p->prefix.s6_addr[2] = 0x0d;
+        p->prefix.s6_addr[3] = 0xb8;
+        p->prefix.s6_addr[5] = (uint8_t) b5;
+        p->prefixlen = len;
+        p->onlink = l;
+        p->autonomous = a;
+        p->valid_sec = valid;
+        p->preferred_sec = pref;
+}
+
+static const uint8_t test_mac[6] = { 0x02, 0x00, 0x00, 0x00, 0x00, 0x01 };
+
+/* Router lifetime 1800 with the SLLAO; 2001:db8:1::/64 L=0 A=1 3600/1800
+ * (flags 0x40); 2001:db8:2::/64 L=1 A=1 with infinite lifetimes; RDNSS
+ * lifetime 3600 with 2001:db8::53 and 2001:db8::54. */
+static const char golden_ra_hex[] =
+                "86 00 0000 00 00 0708 00000000 00000000"
+                "01 01 020000000001"
+                "03 04 40 40 00000e10 00000708 00000000 20010db8000100000000000000000000"
+                "03 04 40 c0 ffffffff ffffffff 00000000 20010db8000200000000000000000000"
+                "19 05 0000 00000e10 20010db8000000000000000000000053"
+                "20010db8000000000000000000000054";
+
+static void golden_build(NdiscRaBuild *ra, NdiscPrefixInfo pfx[2], struct in6_addr dns[2]) {
+        set_prefix(&pfx[0], 1, 64, false, true, 3600, 1800);
+        set_prefix(&pfx[1], 2, 64, true, true, NDISC_LIFETIME_INFINITE, NDISC_LIFETIME_INFINITE);
+        memset(dns, 0, 2 * sizeof(*dns));
+        for (int i = 0; i < 2; i++) {
+                dns[i].s6_addr[0] = 0x20;
+                dns[i].s6_addr[1] = 0x01;
+                dns[i].s6_addr[2] = 0x0d;
+                dns[i].s6_addr[3] = 0xb8;
+                dns[i].s6_addr[15] = (uint8_t) (0x53 + i);
+        }
+
+        *ra = (NdiscRaBuild){
+                .pref = NDISC_PREF_MEDIUM,
+                .router_lifetime = 1800,
+                .sllao = test_mac,
+                .prefixes = pfx,
+                .n_prefixes = 2,
+                .rdnss = dns,
+                .n_rdnss = 2,
+                .rdnss_lifetime = 3600,
+        };
+}
+
+static void test_ra_build_golden(void) {
+        uint8_t want[256], buf[NDISC_RA_BUILD_MAX];
+        size_t n = unhex(golden_ra_hex, want, sizeof(want)), len;
+        NdiscPrefixInfo pfx[2], got;
+        struct in6_addr dns[2], a;
+        NdiscRaBuild ra;
+        NdiscRaHeader h;
+        NdiscOptIter it;
+        NdiscOpt opt;
+        uint32_t lifetime;
+        size_t k = 0, servers;
+        int r;
+
+        golden_build(&ra, pfx, dns);
+        len = ndisc_ra_build(buf, sizeof(buf), &ra);
+        ASSERT_EQ_INT((int) len, (int) n);
+        ASSERT_TRUE(memcmp(buf, want, n) == 0);
+
+        /* Read back through the receive side. */
+        ASSERT_EQ_INT(ndisc_ra_parse_header(buf, len, &h), 0);
+        ASSERT_EQ_INT(h.router_lifetime, 1800);
+        ASSERT_EQ_INT(h.pref, NDISC_PREF_MEDIUM);
+        ASSERT_TRUE(!h.managed && !h.other);
+        ASSERT_EQ_INT(ndisc_ra_check_options(buf, len), 0);
+        ndisc_opt_iter_init(&it, buf, len);
+        while ((r = ndisc_opt_iter_next(&it, &opt)) > 0) {
+                switch (opt.type) {
+                case NDISC_OPT_SLLAO:
+                        ASSERT_TRUE(opt.len == 8 && memcmp(opt.data + 2, test_mac, 6) == 0);
+                        break;
+                case NDISC_OPT_PREFIX:
+                        ASSERT_TRUE(k < 2);
+                        ASSERT_EQ_INT(ndisc_opt_prefix(&opt, &got), 0);
+                        ASSERT_TRUE(memcmp(&got.prefix, &pfx[k].prefix, sizeof(got.prefix)) == 0);
+                        ASSERT_EQ_INT(got.prefixlen, 64);
+                        ASSERT_TRUE(got.onlink == pfx[k].onlink && got.autonomous == pfx[k].autonomous);
+                        ASSERT_TRUE(got.valid_sec == pfx[k].valid_sec &&
+                                    got.preferred_sec == pfx[k].preferred_sec);
+                        k++;
+                        break;
+                case NDISC_OPT_RDNSS:
+                        ASSERT_EQ_INT(ndisc_opt_rdnss(&opt, &lifetime, &servers), 0);
+                        ASSERT_EQ_INT((int) lifetime, 3600);
+                        ASSERT_EQ_INT((int) servers, 2);
+                        ndisc_opt_rdnss_addr(&opt, 1, &a);
+                        ASSERT_TRUE(memcmp(&a, &dns[1], sizeof(a)) == 0);
+                        break;
+                default:
+                        ASSERT_TRUE(false);
+                }
+        }
+        ASSERT_EQ_INT(r, 0);
+        ASSERT_EQ_INT((int) k, 2);
+}
+
+static void test_ra_build_flags(void) {
+        uint8_t buf[NDISC_RA_BUILD_MAX];
+        NdiscPrefixInfo p;
+        NdiscRaBuild ra = { .pref = NDISC_PREF_HIGH, .router_lifetime = 0 };
+
+        /* RFC 4191 2.2: no preference without a router lifetime. */
+        ASSERT_EQ_INT((int) ndisc_ra_build(buf, sizeof(buf), &ra), 16);
+        ASSERT_EQ_INT(buf[5], 0x00);
+        ra.router_lifetime = 600;
+        ASSERT_EQ_INT((int) ndisc_ra_build(buf, sizeof(buf), &ra), 16);
+        ASSERT_EQ_INT(buf[5], 0x08);
+        ra.pref = NDISC_PREF_LOW;
+        ASSERT_EQ_INT((int) ndisc_ra_build(buf, sizeof(buf), &ra), 16);
+        ASSERT_EQ_INT(buf[5], 0x18);
+        ra.pref = NDISC_PREF_MEDIUM;
+        ASSERT_EQ_INT((int) ndisc_ra_build(buf, sizeof(buf), &ra), 16);
+        ASSERT_EQ_INT(buf[5], 0x00);
+
+        /* The A flag of a /56 goes out as configured. */
+        set_prefix(&p, 3, 56, true, true, 600, 300);
+        ra.prefixes = &p;
+        ra.n_prefixes = 1;
+        ASSERT_EQ_INT((int) ndisc_ra_build(buf, sizeof(buf), &ra), 48);
+        ASSERT_EQ_INT(buf[16 + 2], 56);
+        ASSERT_EQ_INT(buf[16 + 3], 0xc0);
+}
+
+static void test_ra_build_sizes(void) {
+        uint8_t buf[NDISC_RA_BUILD_MAX + 1];
+        NdiscPrefixInfo pfx[16];
+        struct in6_addr dns[8];
+        NdiscRaBuild ra;
+
+        memset(dns, 0x20, sizeof(dns));
+        for (unsigned i = 0; i < 16; i++)
+                set_prefix(&pfx[i], i, 64, true, true, 600, 300);
+        ra = (NdiscRaBuild){
+                .router_lifetime = 1800,
+                .sllao = test_mac,
+                .prefixes = pfx,
+                .n_prefixes = 16,
+                .rdnss = dns,
+                .n_rdnss = 8,
+                .rdnss_lifetime = 600,
+        };
+
+        ASSERT_EQ_INT((int) ndisc_ra_build(buf, NDISC_RA_BUILD_MAX, &ra), NDISC_RA_BUILD_MAX);
+        for (size_t size = 0; size < NDISC_RA_BUILD_MAX; size++)
+                ASSERT_EQ_INT((int) ndisc_ra_build(buf, size, &ra), 0);
+        ASSERT_EQ_INT(ndisc_ra_check_options(buf, NDISC_RA_BUILD_MAX), 0);
+
+        /* The final advertisement: header and SLLAO only. */
+        ra = (NdiscRaBuild){ .sllao = test_mac };
+        ASSERT_EQ_INT((int) ndisc_ra_build(buf, 24, &ra), 24);
+        ASSERT_EQ_INT((int) ndisc_ra_build(buf, 23, &ra), 0);
+}
+
+static void test_rs_check(void) {
+        uint8_t rs[64];
+        size_t n;
+
+        n = unhex("85 00 0000 00000000", rs, sizeof(rs));
+        ASSERT_EQ_INT(ndisc_rs_check(rs, n, false), 0);
+        ASSERT_EQ_INT(ndisc_rs_check(rs, n, true), 0);
+        ASSERT_EQ_INT(ndisc_rs_check(rs, n - 1, false), -EBADMSG);
+        ASSERT_EQ_INT(ndisc_rs_check(NULL, 8, false), -EBADMSG);
+
+        /* With an SLLAO: fine from a link-local source, not from ::. */
+        n = unhex("85 00 0000 00000000 01 01 020000000001", rs, sizeof(rs));
+        ASSERT_EQ_INT(ndisc_rs_check(rs, n, false), 0);
+        ASSERT_EQ_INT(ndisc_rs_check(rs, n, true), -EBADMSG);
+
+        /* An unknown option is skipped. */
+        n = unhex("85 00 0000 00000000 0e 01 000000000000", rs, sizeof(rs));
+        ASSERT_EQ_INT(ndisc_rs_check(rs, n, true), 0);
+
+        rs[1] = 1;
+        ASSERT_EQ_INT(ndisc_rs_check(rs, n, false), -EBADMSG);
+        rs[1] = 0;
+        rs[0] = 0x86;
+        ASSERT_EQ_INT(ndisc_rs_check(rs, n, false), -EBADMSG);
+
+        n = unhex("85 00 0000 00000000 01 00 020000000001", rs, sizeof(rs));
+        ASSERT_EQ_INT(ndisc_rs_check(rs, n, false), -EBADMSG);
+        n = unhex("85 00 0000 00000000 01 02 020000000001", rs, sizeof(rs));
+        ASSERT_EQ_INT(ndisc_rs_check(rs, n, false), -EBADMSG);
+        n = unhex("85 00 0000 00000000 01", rs, sizeof(rs));
+        ASSERT_EQ_INT(ndisc_rs_check(rs, n, false), -EBADMSG);
+}
+
+static void test_rs_truncation_and_mutation(void) {
+        uint8_t rs[64], m[64];
+        size_t n = unhex(
+                        "85 00 0000 00000000 01 01 020000000001 0e 02 0000000000000000000000000000",
+                        rs,
+                        sizeof(rs));
+
+        ASSERT_EQ_INT(ndisc_rs_check(rs, n, false), 0);
+
+        for (size_t len = 0; len <= n; len++) {
+                int r = ndisc_rs_check(rs, len, false);
+
+                ASSERT_TRUE(r == 0 || r == -EBADMSG);
+        }
+
+        for (size_t i = 0; i < n; i++)
+                for (unsigned v = 0; v < 256; v++) {
+                        int r;
+
+                        memcpy(m, rs, n);
+                        m[i] = (uint8_t) v;
+                        r = ndisc_rs_check(m, n, v & 1);
+                        ASSERT_TRUE(r == 0 || r == -EBADMSG);
+                }
+}
+
 int main(void) {
         test_header();
         test_full_decode();
@@ -607,6 +858,11 @@ int main(void) {
         test_truncation_and_mutation();
         test_rs_build();
         test_lifetimes();
+        test_ra_build_golden();
+        test_ra_build_flags();
+        test_ra_build_sizes();
+        test_rs_check();
+        test_rs_truncation_and_mutation();
 
         printf("test-netd-ndisc-msg: all checks passed\n");
         return 0;
