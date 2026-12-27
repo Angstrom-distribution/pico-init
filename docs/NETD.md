@@ -387,7 +387,7 @@ lifetime of 3600 s.
 Time spans are a bare number of seconds, `infinity`, or numbers with units
 `us`, `ms`, `s`, `m`/`min`, `h`/`hr` and `d` (with the long spellings
 `usec`, `msec`, `sec`, `second`, `minute`, `hour`, `day` and their plurals),
-summed, as `1h 30min`.
+summed, as `1h 30min` or `1 h 30 min`.
 
 ### [IPv6Prefix]
 
