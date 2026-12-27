@@ -385,11 +385,11 @@ bool network_dhcp4_enabled(const Network *nw);
 /*
  * A time span as networkd's [IPv6SendRA] and [IPv6Prefix] keys take it, in
  * the subset where netd and systemd's parse_sec() agree: "infinity", a bare
- * number of seconds, or one or more <number><unit> groups, optionally
- * separated by spaces, with the units us, usec, ms, msec, s, sec, second(s),
- * m, min, minute(s), h, hr, hour(s), d, day(s). Fractions, signs and other
- * units are refused. 0 with *ret set (USEC_INFINITY for "infinity"), or
- * -EINVAL.
+ * number of seconds, or one or more <number><unit> groups, with optional
+ * spaces between a number and its unit and between groups, and the units us,
+ * usec, ms, msec, s, sec, second(s), m, min, minute(s), h, hr, hour(s), d,
+ * day(s). Fractions, signs and other units are refused. 0 with *ret set
+ * (USEC_INFINITY for "infinity"), or -EINVAL.
  */
 int netd_parse_sec(const char *s, usec_t *ret);
 

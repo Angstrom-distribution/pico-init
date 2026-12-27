@@ -2232,6 +2232,9 @@ static void test_parse_sec(void) {
                 { "3seconds",      3ULL * USEC_PER_SEC },
                 { "infinity",            USEC_INFINITY },
                 {      "010",     10ULL * USEC_PER_SEC },
+                {      "2 h",   7200ULL * USEC_PER_SEC },
+                {   "30 min",   1800ULL * USEC_PER_SEC },
+                { "1 h\t30m",   5400ULL * USEC_PER_SEC },
         };
         static const char * const bad[] = {
                 "",
@@ -2249,6 +2252,8 @@ static void test_parse_sec(void) {
                 "99999999999999999999d",
                 "1h  x",
                 "+5",
+                "2 hx",
+                "5 h 30",
         };
         usec_t v;
 
