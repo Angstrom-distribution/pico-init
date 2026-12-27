@@ -63,6 +63,10 @@ int network_new(Network **ret) {
         nw->ra_route_metric[1] = NETWORK_RA_METRIC_MEDIUM;
         nw->ra_route_metric[2] = NETWORK_RA_METRIC_LOW;
 
+        nw->ipv6_forwarding = -1;
+        nw->radv_router_lifetime_sec = NETWORK_RADV_ROUTER_LIFETIME_DEFAULT;
+        nw->radv_emit_dns = true;
+
         *ret = nw;
         return 0;
 }
@@ -79,6 +83,8 @@ Network *network_free(Network *nw) {
         free(nw->routes);
         free(nw->dns);
         free(nw->ntp);
+        free(nw->radv_dns);
+        free(nw->ra_prefixes);
         free(nw);
         return NULL;
 }
@@ -482,18 +488,38 @@ static int parse_route_metric(const char *s, uint32_t *ret) {
 
 /* --- [Address] and Address= --- */
 
+/* An assignment of a router advertisement key netd does not send, kept
+ * until the end of the last drop-in decides whether IPv6SendRA= is on. */
+typedef struct NetworkRadvUnsupported {
+        const char *file;
+        unsigned line;
+        const char *section; /* static */
+        const char *key;     /* static; NULL for a whole section */
+} NetworkRadvUnsupported;
+
+#define NETWORK_RADV_UNSUPPORTED_MAX 8
+
 /*
- * Parse state that lives only while one file is scanned. `cur` and `cur_route`
- * are the entries the open [Address] and [Route] sections fill, -1 when there
- * is none or the file is over NETWORK_ADDRESS_MAX or NETWORK_ROUTE_MAX, whose
- * entries are then ignored.
+ * Parse state that lives only while one file is scanned. `cur`, `cur_route`
+ * and `cur_ra_prefix` are the entries the open [Address], [Route] and
+ * [IPv6Prefix] sections fill, -1 when there is none or the file is over the
+ * cap, whose entries are then ignored.
  */
 typedef struct NetworkParser {
         Network *nw;
         ssize_t cur;
         ssize_t cur_route;
+        ssize_t cur_ra_prefix;
         bool warned_cap;
         bool warned_route_cap;
+        bool warned_ra_prefix_cap;
+        bool warned_radv_dns_cap;
+
+        /* Kept across the drop-ins: see NetworkRadvUnsupported. */
+        NetworkRadvUnsupported unsupported[NETWORK_RADV_UNSUPPORTED_MAX];
+        size_t n_unsupported;
+        unsigned unsupported_more;
+        bool sec_unsupported_seen; /* the open unimplemented section is recorded */
 
         /* The open qdisc kind section, committed when the next section or the
          * end of the file closes it: Parent= may come after other keys. */
@@ -565,6 +591,38 @@ static ssize_t network_route_append(NetworkParser *p, const char *path, unsigned
         grown[nw->n_routes].line = line;
         grown[nw->n_routes].file = path;
         return (ssize_t) nw->n_routes++;
+}
+
+/* The same for an [IPv6Prefix] section, with networkd's defaults. */
+static ssize_t network_ra_prefix_append(NetworkParser *p, const char *path, unsigned line) {
+        Network *nw = p->nw;
+        NetworkRaPrefix *grown;
+
+        if (nw->n_ra_prefixes >= NETWORK_RA_PREFIX_MAX) {
+                if (!p->warned_ra_prefix_cap)
+                        pico_log(PICO_LOG_WARNING,
+                                 "%s:%u: more than %d [IPv6Prefix] sections, ignoring the rest",
+                                 path,
+                                 line,
+                                 NETWORK_RA_PREFIX_MAX);
+                p->warned_ra_prefix_cap = true;
+                return -1;
+        }
+
+        grown = realloc(nw->ra_prefixes, (nw->n_ra_prefixes + 1) * sizeof(*grown));
+        if (!grown)
+                return -ENOMEM;
+
+        nw->ra_prefixes = grown;
+        grown[nw->n_ra_prefixes] = (NetworkRaPrefix){
+                .onlink = true,
+                .autonomous = true,
+                .valid_sec = NETWORK_RADV_VALID_LIFETIME_DEFAULT,
+                .preferred_sec = NETWORK_RADV_PREFERRED_LIFETIME_DEFAULT,
+                .file = path,
+                .line = line,
+        };
+        return (ssize_t) nw->n_ra_prefixes++;
 }
 
 /* [QDisc] is not read: in networkd it holds only clsact and ingress, which
@@ -651,6 +709,8 @@ static int network_section_handler(const char *path, unsigned line, const char *
 
         p->cur = -1;
         p->cur_route = -1;
+        p->cur_ra_prefix = -1;
+        p->sec_unsupported_seen = false;
 
         if (strcmp(section, "Address") == 0) {
                 i = network_address_append(p, path, line);
@@ -662,6 +722,11 @@ static int network_section_handler(const char *path, unsigned line, const char *
                 if (i == -ENOMEM)
                         return -ENOMEM;
                 p->cur_route = i;
+        } else if (strcmp(section, "IPv6Prefix") == 0) {
+                i = network_ra_prefix_append(p, path, line);
+                if (i == -ENOMEM)
+                        return -ENOMEM;
+                p->cur_ra_prefix = i;
         }
 
         return 0;
@@ -1508,6 +1573,577 @@ static int config_parse_ra_token(
         return 0;
 }
 
+/* --- [IPv6SendRA], [IPv6Prefix] and [Network] IPv6SendRA= --- */
+
+static const struct {
+        const char *name;
+        usec_t usec;
+} sec_units[] = {
+        {      "us",                    1 },
+        {    "usec",                    1 },
+        {      "ms",        USEC_PER_MSEC },
+        {    "msec",        USEC_PER_MSEC },
+        {       "s",         USEC_PER_SEC },
+        {     "sec",         USEC_PER_SEC },
+        {  "second",         USEC_PER_SEC },
+        { "seconds",         USEC_PER_SEC },
+        {       "m",    60 * USEC_PER_SEC },
+        {     "min",    60 * USEC_PER_SEC },
+        {  "minute",    60 * USEC_PER_SEC },
+        { "minutes",    60 * USEC_PER_SEC },
+        {       "h",  3600 * USEC_PER_SEC },
+        {      "hr",  3600 * USEC_PER_SEC },
+        {    "hour",  3600 * USEC_PER_SEC },
+        {   "hours",  3600 * USEC_PER_SEC },
+        {       "d", 86400 * USEC_PER_SEC },
+        {     "day", 86400 * USEC_PER_SEC },
+        {    "days", 86400 * USEC_PER_SEC },
+};
+
+/* Decimal digits at *s into *ret, at most 19 of them so the value fits; the
+ * count, 0 for none. A leading zero is plain decimal to parse_sec() too. */
+static size_t sec_digits(const char *s, unsigned long long *ret) {
+        unsigned long long v = 0;
+        size_t n = 0;
+
+        while (s[n] >= '0' && s[n] <= '9') {
+                if (n == 19)
+                        return 0;
+                v = v * 10 + (unsigned long long) (s[n] - '0');
+                n++;
+        }
+
+        *ret = v;
+        return n;
+}
+
+int netd_parse_sec(const char *s, usec_t *ret) {
+        usec_t total = 0;
+        unsigned long long v;
+        size_t n;
+
+        if (!s || !ret)
+                return -EINVAL;
+
+        if (strcmp(s, "infinity") == 0) {
+                *ret = USEC_INFINITY;
+                return 0;
+        }
+
+        n = sec_digits(s, &v);
+        if (n > 0 && s[n] == '\0') {
+                if (v > (USEC_INFINITY - 1) / USEC_PER_SEC)
+                        return -EINVAL;
+                *ret = (usec_t) v * USEC_PER_SEC;
+                return 0;
+        }
+
+        if (*s == '\0')
+                return -EINVAL;
+
+        while (*s) {
+                size_t ulen = 0, k;
+
+                n = sec_digits(s, &v);
+                if (n == 0)
+                        return -EINVAL;
+                s += n;
+
+                while ((s[ulen] >= 'a' && s[ulen] <= 'z') || (s[ulen] >= 'A' && s[ulen] <= 'Z'))
+                        ulen++;
+
+                for (k = 0; k < sizeof(sec_units) / sizeof(sec_units[0]); k++)
+                        if (strlen(sec_units[k].name) == ulen && strncmp(sec_units[k].name, s, ulen) == 0)
+                                break;
+                if (k == sizeof(sec_units) / sizeof(sec_units[0]))
+                        return -EINVAL;
+                s += ulen;
+
+                if (v > (USEC_INFINITY - 1 - total) / sec_units[k].usec)
+                        return -EINVAL;
+                total += (usec_t) v * sec_units[k].usec;
+
+                while (*s == ' ' || *s == '\t')
+                        s++;
+        }
+
+        *ret = total;
+        return 0;
+}
+
+static int config_parse_ipv6_send_ra(
+                Network *nw, const char *path, unsigned line, const char *lvalue, const char *rvalue) {
+        return config_parse_bool_field(path, line, lvalue, rvalue, &nw->ipv6_send_ra);
+}
+
+static int config_parse_ipv6_forwarding(
+                Network *nw, const char *path, unsigned line, const char *lvalue, const char *rvalue) {
+        bool b;
+
+        if (*rvalue == '\0') {
+                nw->ipv6_forwarding = -1;
+                return 0;
+        }
+
+        if (network_parse_bool(rvalue, &b) < 0) {
+                pico_log(PICO_LOG_WARNING, "%s:%u: invalid %s= value '%s', ignoring", path, line, lvalue, rvalue);
+                return 0;
+        }
+
+        nw->ipv6_forwarding = b;
+        return 0;
+}
+
+static int config_parse_radv_router_lifetime(
+                Network *nw, const char *path, unsigned line, const char *lvalue, const char *rvalue) {
+        usec_t u;
+
+        if (*rvalue == '\0') {
+                nw->radv_router_lifetime_sec = NETWORK_RADV_ROUTER_LIFETIME_DEFAULT;
+                return 0;
+        }
+
+        if (netd_parse_sec(rvalue, &u) < 0) {
+                pico_log(PICO_LOG_WARNING, "%s:%u: invalid %s= value '%s', ignoring", path, line, lvalue, rvalue);
+                return 0;
+        }
+
+        if (u > 0 && u < NETWORK_RADV_ROUTER_LIFETIME_MIN * USEC_PER_SEC) {
+                pico_log(PICO_LOG_WARNING,
+                         "%s:%u: router lifetime %s is too short, using %ds",
+                         path,
+                         line,
+                         rvalue,
+                         NETWORK_RADV_ROUTER_LIFETIME_MIN);
+                u = NETWORK_RADV_ROUTER_LIFETIME_MIN * USEC_PER_SEC;
+        } else if (u > NETWORK_RADV_ROUTER_LIFETIME_MAX * USEC_PER_SEC) {
+                pico_log(PICO_LOG_WARNING,
+                         "%s:%u: router lifetime %s is too large, using %ds",
+                         path,
+                         line,
+                         rvalue,
+                         NETWORK_RADV_ROUTER_LIFETIME_MAX);
+                u = NETWORK_RADV_ROUTER_LIFETIME_MAX * USEC_PER_SEC;
+        }
+
+        nw->radv_router_lifetime_sec = (uint16_t) (u / USEC_PER_SEC + (u % USEC_PER_SEC != 0));
+        return 0;
+}
+
+static int config_parse_radv_emit_dns(
+                Network *nw, const char *path, unsigned line, const char *lvalue, const char *rvalue) {
+        return config_parse_bool_field(path, line, lvalue, rvalue, &nw->radv_emit_dns);
+}
+
+/* [IPv6SendRA] DNS=: IPv6 literals, or _link_local for the link's own
+ * link-local address, stored as ::. A bad token costs itself only. */
+static int config_parse_radv_dns(
+                NetworkParser *p, const char *path, unsigned line, const char *lvalue, const char *rvalue) {
+        Network *nw = p->nw;
+        char *copy, *saveptr = NULL, *tok;
+
+        if (*rvalue == '\0') {
+                nw->radv_dns = pico_mfree(nw->radv_dns);
+                nw->n_radv_dns = 0;
+                return 0;
+        }
+
+        copy = pico_strdup(rvalue);
+        if (!copy)
+                return -ENOMEM;
+
+        for (tok = strtok_r(copy, " \t", &saveptr); tok; tok = strtok_r(NULL, " \t", &saveptr)) {
+                struct in6_addr a = IN6ADDR_ANY_INIT, *grown;
+
+                if (strcmp(tok, "_link_local") != 0 &&
+                    (inet_pton(AF_INET6, tok, &a) != 1 || IN6_IS_ADDR_UNSPECIFIED(&a))) {
+                        pico_log(PICO_LOG_WARNING,
+                                 "%s:%u: %s= value '%s' is not an IPv6 server address, ignoring",
+                                 path,
+                                 line,
+                                 lvalue,
+                                 tok);
+                        continue;
+                }
+
+                if (nw->n_radv_dns >= NETWORK_RADV_DNS_MAX) {
+                        if (!p->warned_radv_dns_cap)
+                                pico_log(PICO_LOG_WARNING,
+                                         "%s:%u: more than %d servers in [IPv6SendRA] DNS=, ignoring the rest",
+                                         path,
+                                         line,
+                                         NETWORK_RADV_DNS_MAX);
+                        p->warned_radv_dns_cap = true;
+                        break;
+                }
+
+                grown = realloc(nw->radv_dns, (nw->n_radv_dns + 1) * sizeof(*grown));
+                if (!grown) {
+                        pico_mfree(copy);
+                        return -ENOMEM;
+                }
+                nw->radv_dns = grown;
+                nw->radv_dns[nw->n_radv_dns++] = a;
+        }
+
+        pico_mfree(copy);
+        return 0;
+}
+
+typedef int (*NetworkRaPrefixParseFn)(
+                NetworkRaPrefix *e, const char *path, unsigned line, const char *lvalue, const char *rvalue);
+
+static void ra_prefix_invalid(
+                NetworkRaPrefix *e, const char *path, unsigned line, const char *lvalue, const char *rvalue) {
+        pico_log(PICO_LOG_WARNING,
+                 "%s:%u: invalid %s= value '%s', ignoring the [IPv6Prefix] section",
+                 path,
+                 line,
+                 lvalue,
+                 rvalue);
+        e->invalid = true;
+}
+
+/* A prefix, or a bare address taken as a /128, as in_addr_prefix_from_string(). */
+static int config_parse_ra_prefix_prefix(
+                NetworkRaPrefix *e, const char *path, unsigned line, const char *lvalue, const char *rvalue) {
+        NetdInAddr a;
+        unsigned char plen = 128;
+        int family, r;
+
+        r = strchr(rvalue, '/') ? netd_prefix_parse(rvalue, &family, &a, &plen) :
+                                  netd_addr_parse(rvalue, &family, &a);
+        if (r < 0 || family != AF_INET6) {
+                ra_prefix_invalid(e, path, line, lvalue, rvalue);
+                return 0;
+        }
+
+        netd_addr_mask(AF_INET6, &a, plen);
+        e->prefix = a.in6;
+        e->prefixlen = plen;
+        e->prefix_set = true;
+        return 0;
+}
+
+static int config_parse_ra_prefix_bool(
+                NetworkRaPrefix *e, const char *path, unsigned line, const char *lvalue, const char *rvalue) {
+        bool b;
+
+        if (network_parse_bool(rvalue, &b) < 0) {
+                ra_prefix_invalid(e, path, line, lvalue, rvalue);
+                return 0;
+        }
+
+        if (strcmp(lvalue, "OnLink") == 0)
+                e->onlink = b;
+        else
+                e->autonomous = b;
+        return 0;
+}
+
+static int config_parse_ra_prefix_lifetime(
+                NetworkRaPrefix *e, const char *path, unsigned line, const char *lvalue, const char *rvalue) {
+        usec_t u;
+        uint32_t sec;
+
+        if (netd_parse_sec(rvalue, &u) < 0) {
+                ra_prefix_invalid(e, path, line, lvalue, rvalue);
+                return 0;
+        }
+
+        if (u == USEC_INFINITY)
+                sec = UINT32_MAX;
+        else if (u / USEC_PER_SEC + (u % USEC_PER_SEC != 0) >= UINT32_MAX) {
+                pico_log(PICO_LOG_WARNING,
+                         "%s:%u: %s=%s is too long, ignoring the [IPv6Prefix] section",
+                         path,
+                         line,
+                         lvalue,
+                         rvalue);
+                e->invalid = true;
+                return 0;
+        } else
+                sec = (uint32_t) (u / USEC_PER_SEC + (u % USEC_PER_SEC != 0));
+
+        if (strcmp(lvalue, "ValidLifetimeSec") == 0)
+                e->valid_sec = sec;
+        else
+                e->preferred_sec = sec;
+        return 0;
+}
+
+static const struct {
+        const char *lvalue;
+        NetworkRaPrefixParseFn parse;
+} ra_prefix_config_items[] = {
+        {                   "Prefix",   config_parse_ra_prefix_prefix },
+        {                   "OnLink",     config_parse_ra_prefix_bool },
+        { "AddressAutoconfiguration",     config_parse_ra_prefix_bool },
+        {         "ValidLifetimeSec", config_parse_ra_prefix_lifetime },
+        {     "PreferredLifetimeSec", config_parse_ra_prefix_lifetime },
+};
+
+/*
+ * Router advertisement keys and sections netd does not send. Each changes
+ * what every host on the link learns, so with IPv6SendRA= on an assignment
+ * away from networkd's default is a warning; otherwise it is a debug message
+ * like any other unknown key.
+ */
+typedef enum RadvUnsupportedDefault {
+        RADV_DEFAULT_EMPTY,  /* any non-empty value matters */
+        RADV_DEFAULT_FALSE,  /* a true boolean matters */
+        RADV_DEFAULT_ZERO,   /* a non-zero number or time span matters */
+        RADV_DEFAULT_PREF,   /* a preference other than medium matters */
+        RADV_DEFAULT_UPLINK, /* an interface other than :auto or :none matters */
+        RADV_DEFAULT_NEVER,  /* without effect in netd: always debug */
+} RadvUnsupportedDefault;
+
+static const struct {
+        const char *section;
+        const char *key;
+        RadvUnsupportedDefault dflt;
+} radv_unsupported_keys[] = {
+        { "IPv6SendRA",     "RouterPreference",   RADV_DEFAULT_PREF },
+        { "IPv6SendRA",             "HopLimit",   RADV_DEFAULT_ZERO },
+        { "IPv6SendRA",     "ReachableTimeSec",   RADV_DEFAULT_ZERO },
+        { "IPv6SendRA",        "RetransmitSec",   RADV_DEFAULT_ZERO },
+        { "IPv6SendRA",              "Domains",  RADV_DEFAULT_EMPTY },
+        { "IPv6SendRA",       "DNSLifetimeSec",  RADV_DEFAULT_EMPTY },
+        { "IPv6SendRA",      "UplinkInterface", RADV_DEFAULT_UPLINK },
+        { "IPv6SendRA", "HomeAgentLifetimeSec",  RADV_DEFAULT_EMPTY },
+        { "IPv6SendRA",  "HomeAgentPreference",  RADV_DEFAULT_EMPTY },
+        { "IPv6SendRA",              "Managed",  RADV_DEFAULT_FALSE },
+        { "IPv6SendRA",     "OtherInformation",  RADV_DEFAULT_FALSE },
+        { "IPv6SendRA",            "HomeAgent",  RADV_DEFAULT_FALSE },
+        { "IPv6SendRA",          "EmitDomains",  RADV_DEFAULT_NEVER },
+        { "IPv6Prefix",               "Assign",  RADV_DEFAULT_FALSE },
+        { "IPv6Prefix",                "Token",  RADV_DEFAULT_NEVER },
+        { "IPv6Prefix",          "RouteMetric",  RADV_DEFAULT_NEVER },
+        {    "Network", "DHCPPrefixDelegation",  RADV_DEFAULT_FALSE },
+        {    "Network", "IPv6PrefixDelegation",  RADV_DEFAULT_EMPTY },
+};
+
+static const char * const radv_unsupported_sections[] = {
+        "IPv6RoutePrefix",
+        "IPv6PREF64Prefix",
+        "IPv6PrefixDelegation",
+};
+
+static bool radv_value_is_default(RadvUnsupportedDefault d, const char *v) {
+        usec_t u;
+        bool b;
+
+        if (*v == '\0')
+                return true;
+
+        switch (d) {
+        case RADV_DEFAULT_FALSE:
+                return network_parse_bool(v, &b) < 0 || !b;
+        case RADV_DEFAULT_ZERO:
+                return netd_parse_sec(v, &u) == 0 && u == 0;
+        case RADV_DEFAULT_PREF:
+                return strcmp(v, "medium") == 0 || strcmp(v, "normal") == 0 || strcmp(v, "default") == 0;
+        case RADV_DEFAULT_UPLINK:
+                return strcmp(v, ":auto") == 0 || strcmp(v, ":none") == 0;
+        case RADV_DEFAULT_NEVER:
+                return true;
+        default:
+                return false;
+        }
+}
+
+static void radv_unsupported_log(PicoLogLevel level, const NetworkRadvUnsupported *u) {
+        if (u->key)
+                pico_log(level,
+                         "%s:%u: %s= in [%s] is not implemented, the advertisements do not carry it",
+                         u->file,
+                         u->line,
+                         u->key,
+                         u->section);
+        else
+                pico_log(level,
+                         "%s:%u: [%s] is not implemented, ignoring the section",
+                         u->file,
+                         u->line,
+                         u->section);
+}
+
+static void radv_unsupported_record(
+                NetworkParser *p, const char *path, unsigned line, const char *section, const char *key, bool dflt) {
+        NetworkRadvUnsupported u = { .file = path, .line = line, .section = section, .key = key };
+
+        if (dflt) {
+                radv_unsupported_log(PICO_LOG_DEBUG, &u);
+                return;
+        }
+
+        if (p->n_unsupported >= NETWORK_RADV_UNSUPPORTED_MAX) {
+                p->unsupported_more++;
+                return;
+        }
+
+        p->unsupported[p->n_unsupported++] = u;
+}
+
+/* True when the assignment is one of the above, now recorded. */
+static bool radv_unsupported_check(
+                NetworkParser *p,
+                const char *path,
+                unsigned line,
+                const char *section,
+                const char *lvalue,
+                const char *rvalue) {
+        for (size_t i = 0; i < sizeof(radv_unsupported_sections) / sizeof(radv_unsupported_sections[0]); i++) {
+                if (strcmp(section, radv_unsupported_sections[i]) != 0)
+                        continue;
+
+                if (!p->sec_unsupported_seen)
+                        radv_unsupported_record(p, path, line, radv_unsupported_sections[i], NULL, false);
+                p->sec_unsupported_seen = true;
+                return true;
+        }
+
+        for (size_t i = 0; i < sizeof(radv_unsupported_keys) / sizeof(radv_unsupported_keys[0]); i++)
+                if (strcmp(section, radv_unsupported_keys[i].section) == 0 &&
+                    strcmp(lvalue, radv_unsupported_keys[i].key) == 0) {
+                        radv_unsupported_record(
+                                        p,
+                                        path,
+                                        line,
+                                        radv_unsupported_keys[i].section,
+                                        radv_unsupported_keys[i].key,
+                                        radv_value_is_default(radv_unsupported_keys[i].dflt, rvalue));
+                        return true;
+                }
+
+        return false;
+}
+
+static bool in6_is_link_local_or_multicast(const struct in6_addr *a) {
+        return IN6_IS_ADDR_LINKLOCAL(a) || IN6_IS_ADDR_MULTICAST(a);
+}
+
+/* `a` within `b` at b's shorter length, or the other way round. */
+static bool ra_prefix_overlaps(const NetworkRaPrefix *a, const NetworkRaPrefix *b) {
+        uint8_t len = a->prefixlen < b->prefixlen ? a->prefixlen : b->prefixlen;
+        NetdInAddr x = { .in6 = a->prefix }, y = { .in6 = b->prefix };
+
+        netd_addr_mask(AF_INET6, &x, len);
+        netd_addr_mask(AF_INET6, &y, len);
+        return netd_addr_eq(AF_INET6, &x, &y);
+}
+
+/*
+ * Once every file is read: the unimplemented keys are reported at the level
+ * IPv6SendRA= decides, and the [IPv6Prefix] sections networkd drops are
+ * dropped. Of two sections for one prefix the later wins; of two that
+ * overlap at different lengths the first wins, where networkd leaves both
+ * cases to hashmap order.
+ */
+static void network_verify_radv(NetworkParser *p) {
+        Network *nw = p->nw;
+        PicoLogLevel level = nw->ipv6_send_ra ? PICO_LOG_WARNING : PICO_LOG_DEBUG;
+        size_t n = 0;
+
+        for (size_t i = 0; i < p->n_unsupported; i++)
+                radv_unsupported_log(level, &p->unsupported[i]);
+        if (p->unsupported_more > 0)
+                pico_log(level,
+                         "%s: and %u more unsupported router advertisement keys",
+                         nw->filename,
+                         p->unsupported_more);
+
+        if (!nw->ipv6_send_ra) {
+                if (nw->n_ra_prefixes > 0)
+                        pico_log(PICO_LOG_DEBUG,
+                                 "%s: IPv6SendRA= is off, ignoring %zu [IPv6Prefix] sections",
+                                 nw->filename,
+                                 nw->n_ra_prefixes);
+                nw->ra_prefixes = pico_mfree(nw->ra_prefixes);
+                nw->n_ra_prefixes = 0;
+                nw->radv_dns = pico_mfree(nw->radv_dns);
+                nw->n_radv_dns = 0;
+                return;
+        }
+
+        for (size_t i = 0; i < nw->n_ra_prefixes; i++) {
+                NetworkRaPrefix e = nw->ra_prefixes[i];
+                char where[PATH_MAX + 16];
+                char buf[INET6_ADDRSTRLEN];
+                size_t k;
+
+                if (e.invalid)
+                        continue;
+
+                if (!e.prefix_set || IN6_IS_ADDR_UNSPECIFIED(&e.prefix)) {
+                        pico_log(PICO_LOG_WARNING,
+                                 "%s:%u: [IPv6Prefix] section without Prefix= field configured, or specified prefix is the null address, ignoring",
+                                 e.file,
+                                 e.line);
+                        continue;
+                }
+
+                if (e.prefixlen < 3) {
+                        pico_log(PICO_LOG_WARNING,
+                                 "%s:%u: invalid prefix length %u in [IPv6Prefix], valid range is 3...128, ignoring the section",
+                                 e.file,
+                                 e.line,
+                                 e.prefixlen);
+                        continue;
+                }
+
+                if (e.preferred_sec > e.valid_sec) {
+                        pico_log(PICO_LOG_WARNING,
+                                 "%s:%u: PreferredLifetimeSec= is larger than ValidLifetimeSec=, ignoring the [IPv6Prefix] section",
+                                 e.file,
+                                 e.line);
+                        continue;
+                }
+
+                if (in6_is_link_local_or_multicast(&e.prefix)) {
+                        pico_log(PICO_LOG_WARNING,
+                                 "%s:%u: hosts ignore a link-local or multicast prefix, ignoring the [IPv6Prefix] section",
+                                 e.file,
+                                 e.line);
+                        continue;
+                }
+
+                for (k = 0; k < n; k++)
+                        if (ra_prefix_overlaps(&nw->ra_prefixes[k], &e))
+                                break;
+
+                if (k < n && nw->ra_prefixes[k].prefixlen != e.prefixlen) {
+                        pico_log(PICO_LOG_WARNING,
+                                 "%s:%u: prefix %s/%u conflicts with the one at %s:%u, ignoring the [IPv6Prefix] section",
+                                 e.file,
+                                 e.line,
+                                 inet_ntop(AF_INET6, &e.prefix, buf, sizeof(buf)),
+                                 e.prefixlen,
+                                 nw->ra_prefixes[k].file,
+                                 nw->ra_prefixes[k].line);
+                        continue;
+                }
+
+                if (k < n) {
+                        pico_log(PICO_LOG_WARNING,
+                                 "%s:%u: prefix %s/%u is also set at %s, using the later one",
+                                 nw->ra_prefixes[k].file,
+                                 nw->ra_prefixes[k].line,
+                                 inet_ntop(AF_INET6, &e.prefix, buf, sizeof(buf)),
+                                 e.prefixlen,
+                                 network_where(where, sizeof(where), nw->ra_prefixes[k].file, e.file, e.line));
+                        memmove(&nw->ra_prefixes[k],
+                                &nw->ra_prefixes[k + 1],
+                                (n - k - 1) * sizeof(*nw->ra_prefixes));
+                        n--;
+                }
+
+                nw->ra_prefixes[n++] = e;
+        }
+
+        nw->n_ra_prefixes = n;
+}
+
 typedef int (*NetworkParseFn)(
                 Network *nw, const char *path, unsigned line, const char *lvalue, const char *rvalue);
 
@@ -1541,6 +2177,10 @@ static const NetworkConfigItem network_config_items[] = {
         { "IPv6AcceptRA",              "UseMTU",               config_parse_ra_use_mtu },
         { "IPv6AcceptRA",         "RouteMetric",          config_parse_ra_route_metric },
         { "IPv6AcceptRA",               "Token",                 config_parse_ra_token },
+        {      "Network",          "IPv6SendRA",             config_parse_ipv6_send_ra },
+        {      "Network",      "IPv6Forwarding",          config_parse_ipv6_forwarding },
+        {   "IPv6SendRA",   "RouterLifetimeSec",     config_parse_radv_router_lifetime },
+        {   "IPv6SendRA",             "EmitDNS",            config_parse_radv_emit_dns },
 };
 
 /*
@@ -1595,6 +2235,15 @@ static int network_conf_handler(
                 return 0;
         }
 
+        if (strcmp(section, "IPv6Prefix") == 0 && p->cur_ra_prefix >= 0)
+                for (i = 0; i < sizeof(ra_prefix_config_items) / sizeof(ra_prefix_config_items[0]); i++)
+                        if (strcmp(ra_prefix_config_items[i].lvalue, lvalue) == 0)
+                                return ra_prefix_config_items[i].parse(
+                                                &nw->ra_prefixes[p->cur_ra_prefix], path, line, lvalue, rvalue);
+
+        if (strcmp(section, "IPv6SendRA") == 0 && strcmp(lvalue, "DNS") == 0)
+                return config_parse_radv_dns(p, path, line, lvalue, rvalue);
+
         if (strcmp(section, "Route") == 0) {
                 if (p->cur_route < 0)
                         return 0;
@@ -1618,6 +2267,9 @@ static int network_conf_handler(
                     strcmp(network_config_items[i].lvalue, lvalue) == 0)
                         return network_config_items[i].parse(nw, path, line, lvalue, rvalue);
 
+        if (radv_unsupported_check(p, path, line, section, lvalue, rvalue))
+                return 0;
+
         pico_log(PICO_LOG_DEBUG, "%s:%u: unknown directive %s= in [%s], ignoring", path, line, lvalue, section);
         return 0;
 }
@@ -1635,8 +2287,11 @@ static int network_scan_file(NetworkParser *parser, const char *path) {
 
         parser->cur = -1;
         parser->cur_route = -1;
+        parser->cur_ra_prefix = -1;
         parser->warned_cap = false;
         parser->warned_route_cap = false;
+        parser->warned_ra_prefix_cap = false;
+        parser->warned_radv_dns_cap = false;
         parser->sec_qdisc = NETWORK_QDISC_NONE;
 
         r = pico_conf_scan_full(path, network_conf_handler, network_section_handler, parser);
@@ -1688,6 +2343,7 @@ static int network_parse_owned(const char *path, char **dropins, Network **ret) 
 
         network_verify_addresses(nw);
         network_verify_routes(nw);
+        network_verify_radv(&parser);
 
         *ret = nw;
         return 0;

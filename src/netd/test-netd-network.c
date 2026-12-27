@@ -18,6 +18,7 @@
  */
 
 #include <arpa/inet.h>
+#include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
 #include <linux/rtnetlink.h>
@@ -2198,6 +2199,407 @@ static void test_dropin_link_state_file(void) {
         fixture_free(&f);
 }
 
+/* --- [IPv6SendRA], [IPv6Prefix] and IPv6SendRA= --- */
+
+/* After capture_end(): lines with both `level` ("warning", "debug") and `needle`. */
+static int capture_hits(const Capture *c, const char *level, const char *needle) {
+        char line[1024], tag[32];
+        int hits = 0;
+        FILE *f = fopen(c->path, "re");
+
+        ASSERT_TRUE(f != NULL);
+        snprintf(tag, sizeof(tag), "[%s]", level);
+        while (fgets(line, sizeof(line), f))
+                if (strstr(line, tag) && strstr(line, needle))
+                        hits++;
+        fclose(f);
+        return hits;
+}
+
+static void test_parse_sec(void) {
+        static const struct {
+                const char *in;
+                usec_t want;
+        } good[] = {
+                {        "0",                        0 },
+                {     "1800",   1800ULL * USEC_PER_SEC },
+                {    "30min",   1800ULL * USEC_PER_SEC },
+                { "1h 30min",   5400ULL * USEC_PER_SEC },
+                {  "1h30min",   5400ULL * USEC_PER_SEC },
+                {       "2d", 172800ULL * USEC_PER_SEC },
+                {    "500ms",   500ULL * USEC_PER_MSEC },
+                {      "7us",                        7 },
+                { "3seconds",      3ULL * USEC_PER_SEC },
+                { "infinity",            USEC_INFINITY },
+                {      "010",     10ULL * USEC_PER_SEC },
+        };
+        static const char * const bad[] = {
+                "",
+                "1.5h",
+                "-5",
+                "0x10",
+                "1M",
+                "1y",
+                "1w",
+                "h",
+                "5 ",
+                "1h 30",
+                "infinityx",
+                "18446744073709551615",
+                "99999999999999999999d",
+                "1h  x",
+                "+5",
+        };
+        usec_t v;
+
+        for (size_t i = 0; i < sizeof(good) / sizeof(good[0]); i++) {
+                ASSERT_EQ_INT(netd_parse_sec(good[i].in, &v), 0);
+                ASSERT_TRUE(v == good[i].want);
+        }
+        for (size_t i = 0; i < sizeof(bad) / sizeof(bad[0]); i++)
+                ASSERT_EQ_INT(netd_parse_sec(bad[i], &v), -EINVAL);
+
+        /* The largest whole number of days still fits; one more does not. */
+        ASSERT_EQ_INT(netd_parse_sec("213503982d", &v), 0);
+        ASSERT_EQ_INT(netd_parse_sec("213503982d 1d", &v), -EINVAL);
+}
+
+static void test_radv_network_keys(void) {
+        char *dir = test_tmpdir_new();
+        Network *nw;
+
+        ASSERT_TRUE(dir != NULL);
+
+        nw = parse_body(dir, "[Match]\nName=usb0\n");
+        ASSERT_TRUE(!nw->ipv6_send_ra);
+        ASSERT_EQ_INT(nw->ipv6_forwarding, -1);
+        ASSERT_EQ_INT(nw->radv_router_lifetime_sec, 1800);
+        ASSERT_TRUE(nw->radv_emit_dns);
+        ASSERT_EQ_INT(nw->n_ra_prefixes, 0);
+        network_free(nw);
+
+        /* An invalid or empty value keeps the earlier one. */
+        nw = parse_body(dir, "[Match]\nName=usb0\n[Network]\nIPv6SendRA=on\nIPv6SendRA=maybe\nIPv6SendRA=\n");
+        ASSERT_TRUE(nw->ipv6_send_ra);
+        network_free(nw);
+        nw = parse_body(dir, "[Match]\nName=usb0\n[Network]\nIPv6SendRA=1\nIPv6SendRA=no\n");
+        ASSERT_TRUE(!nw->ipv6_send_ra);
+        network_free(nw);
+
+        nw = parse_body(dir, "[Match]\nName=usb0\n[Network]\nIPv6Forwarding=yes\n");
+        ASSERT_EQ_INT(nw->ipv6_forwarding, 1);
+        network_free(nw);
+        nw = parse_body(dir, "[Match]\nName=usb0\n[Network]\nIPv6Forwarding=no\nIPv6Forwarding=bogus\n");
+        ASSERT_EQ_INT(nw->ipv6_forwarding, 0);
+        network_free(nw);
+        nw = parse_body(dir, "[Match]\nName=usb0\n[Network]\nIPv6Forwarding=no\nIPv6Forwarding=\n");
+        ASSERT_EQ_INT(nw->ipv6_forwarding, -1);
+        network_free(nw);
+
+        nw = parse_body(dir, "[Match]\nName=usb0\n[Network]\nIPv6SendRA=yes\n[IPv6SendRA]\nEmitDNS=no\n");
+        ASSERT_TRUE(!nw->radv_emit_dns);
+        network_free(nw);
+
+        test_rm_rf(dir);
+        free(dir);
+}
+
+static void test_radv_router_lifetime(void) {
+        static const struct {
+                const char *value;
+                unsigned want;
+                bool warns;
+        } cases[] = {
+                {         "", 1800, false },
+                {        "0",    0, false },
+                {        "2",    4,  true },
+                {    "10000", 9000,  true },
+                { "infinity", 9000,  true },
+                {    "30min", 1800, false },
+                { "1h 30min", 5400, false },
+                {   "4500ms",    5, false },
+                {     "1.5h",  600,  true },
+                {       "-5",  600,  true },
+                {     "0x10",  600,  true },
+                {       "1M",  600,  true },
+        };
+        char *dir = test_tmpdir_new();
+
+        ASSERT_TRUE(dir != NULL);
+
+        for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+                char body[256];
+                Capture cap;
+                Network *nw;
+
+                snprintf(body,
+                         sizeof(body),
+                         "[Match]\nName=usb0\n[Network]\nIPv6SendRA=yes\n[IPv6SendRA]\n"
+                         "RouterLifetimeSec=600\nRouterLifetimeSec=%s\n",
+                         cases[i].value);
+                capture_begin(&cap, dir);
+                nw = parse_body(dir, body);
+                (void) capture_end(&cap, "");
+                ASSERT_EQ_INT(nw->radv_router_lifetime_sec, cases[i].want);
+                ASSERT_EQ_INT(capture_hits(&cap, "warning", "RouterLifetimeSec") +
+                                              capture_hits(&cap, "warning", "router lifetime"),
+                              cases[i].warns ? 1 : 0);
+                network_free(nw);
+        }
+
+        test_rm_rf(dir);
+        free(dir);
+}
+
+static void test_radv_dns(void) {
+        char *dir = test_tmpdir_new();
+        char buf[INET6_ADDRSTRLEN];
+        Capture cap;
+        Network *nw;
+
+        ASSERT_TRUE(dir != NULL);
+
+        capture_begin(&cap, dir);
+        nw = parse_body(dir,
+                        "[Match]\nName=usb0\n[Network]\nIPv6SendRA=yes\n[IPv6SendRA]\n"
+                        "DNS=2001:db8::53 _link_local bogus :: 192.0.2.1 fe80::1%usb0\n");
+        ASSERT_EQ_INT(capture_end(&cap, "is not an IPv6 server address"), 4);
+        ASSERT_EQ_INT(nw->n_radv_dns, 2);
+        ASSERT_STREQ(inet_ntop(AF_INET6, &nw->radv_dns[0], buf, sizeof(buf)), "2001:db8::53");
+        ASSERT_TRUE(IN6_IS_ADDR_UNSPECIFIED(&nw->radv_dns[1]));
+        network_free(nw);
+
+        /* Lines accumulate; an empty one clears. */
+        nw = parse_body(dir,
+                        "[Match]\nName=usb0\n[Network]\nIPv6SendRA=yes\n[IPv6SendRA]\n"
+                        "DNS=2001:db8::1\nDNS=\nDNS=2001:db8::2\nDNS=2001:db8::3\n");
+        ASSERT_EQ_INT(nw->n_radv_dns, 2);
+        ASSERT_STREQ(inet_ntop(AF_INET6, &nw->radv_dns[1], buf, sizeof(buf)), "2001:db8::3");
+        network_free(nw);
+
+        capture_begin(&cap, dir);
+        nw = parse_body(dir,
+                        "[Match]\nName=usb0\n[Network]\nIPv6SendRA=yes\n[IPv6SendRA]\n"
+                        "DNS=2001:db8::1 2001:db8::2 2001:db8::3 2001:db8::4 2001:db8::5\n"
+                        "DNS=2001:db8::6 2001:db8::7 2001:db8::8 2001:db8::9 2001:db8::a\n");
+        ASSERT_EQ_INT(capture_end(&cap, "more than 8 servers"), 1);
+        ASSERT_EQ_INT(nw->n_radv_dns, 8);
+        network_free(nw);
+
+        /* Without IPv6SendRA= the list goes. */
+        nw = parse_body(dir, "[Match]\nName=usb0\n[IPv6SendRA]\nDNS=2001:db8::1\n");
+        ASSERT_EQ_INT(nw->n_radv_dns, 0);
+        network_free(nw);
+
+        test_rm_rf(dir);
+        free(dir);
+}
+
+#define SEND_RA_HEAD "[Match]\nName=usb0\n[Network]\nIPv6SendRA=yes\n"
+
+static void test_radv_prefix_sections(void) {
+        char *dir = test_tmpdir_new();
+        char buf[INET6_ADDRSTRLEN];
+        Capture cap;
+        Network *nw;
+
+        ASSERT_TRUE(dir != NULL);
+
+        /* Defaults, masking, and a bare address as a /128. */
+        nw = parse_body(dir,
+                        SEND_RA_HEAD
+                        "[IPv6Prefix]\nPrefix=2001:db8::1/64\n"
+                        "[IPv6Prefix]\nPrefix=2001:db8:1::1\nOnLink=no\nAddressAutoconfiguration=no\n"
+                        "ValidLifetimeSec=infinity\nPreferredLifetimeSec=infinity\n");
+        ASSERT_EQ_INT(nw->n_ra_prefixes, 2);
+        ASSERT_STREQ(inet_ntop(AF_INET6, &nw->ra_prefixes[0].prefix, buf, sizeof(buf)), "2001:db8::");
+        ASSERT_EQ_INT(nw->ra_prefixes[0].prefixlen, 64);
+        ASSERT_TRUE(nw->ra_prefixes[0].onlink && nw->ra_prefixes[0].autonomous);
+        ASSERT_TRUE(nw->ra_prefixes[0].valid_sec == 3600 && nw->ra_prefixes[0].preferred_sec == 1800);
+        ASSERT_EQ_INT(nw->ra_prefixes[0].line, 5);
+        ASSERT_STREQ(inet_ntop(AF_INET6, &nw->ra_prefixes[1].prefix, buf, sizeof(buf)), "2001:db8:1::1");
+        ASSERT_EQ_INT(nw->ra_prefixes[1].prefixlen, 128);
+        ASSERT_TRUE(!nw->ra_prefixes[1].onlink && !nw->ra_prefixes[1].autonomous);
+        ASSERT_TRUE(nw->ra_prefixes[1].valid_sec == UINT32_MAX &&
+                    nw->ra_prefixes[1].preferred_sec == UINT32_MAX);
+        network_free(nw);
+
+        /* The sections networkd drops, and the link-local and multicast ones netd drops. */
+        capture_begin(&cap, dir);
+        nw = parse_body(dir,
+                        SEND_RA_HEAD
+                        "[IPv6Prefix]\nPrefix=c000::/2\n"
+                        "[IPv6Prefix]\nPrefix=::/0\n"
+                        "[IPv6Prefix]\nPrefix=fe80::/64\n"
+                        "[IPv6Prefix]\nPrefix=ff02::/16\n"
+                        "[IPv6Prefix]\nOnLink=no\n"
+                        "[IPv6Prefix]\nPrefix=::/64\n"
+                        "[IPv6Prefix]\nPrefix=192.0.2.0/24\n");
+        (void) capture_end(&cap, "");
+        ASSERT_EQ_INT(capture_hits(&cap, "warning", "valid range is 3...128"), 1);
+        ASSERT_EQ_INT(capture_hits(&cap, "warning", "without Prefix="), 3);
+        ASSERT_EQ_INT(capture_hits(&cap, "warning", "link-local or multicast"), 2);
+        ASSERT_EQ_INT(capture_hits(&cap, "warning", "invalid Prefix="), 1);
+        ASSERT_EQ_INT(nw->n_ra_prefixes, 0);
+        network_free(nw);
+
+        /* A value that does not parse drops the whole section, valid Prefix= or not. */
+        capture_begin(&cap, dir);
+        nw = parse_body(dir,
+                        SEND_RA_HEAD
+                        "[IPv6Prefix]\nPrefix=2001:db8:2::/64\nOnLink=maybe\n"
+                        "[IPv6Prefix]\nPrefix=2001:db8:3::/64\nValidLifetimeSec=abc\n"
+                        "[IPv6Prefix]\nPrefix=2001:db8:4::/64\nValidLifetimeSec=4294967295\n"
+                        "[IPv6Prefix]\nPrefix=2001:db8:5::/64\nPreferredLifetimeSec=7200\n"
+                        "[IPv6Prefix]\nPrefix=2001:db8:6::/64\nPreferredLifetimeSec=infinity\n");
+        (void) capture_end(&cap, "");
+        ASSERT_EQ_INT(capture_hits(&cap, "warning", "invalid OnLink="), 1);
+        ASSERT_EQ_INT(capture_hits(&cap, "warning", "invalid ValidLifetimeSec="), 1);
+        ASSERT_EQ_INT(capture_hits(&cap, "warning", "is too long"), 1);
+        ASSERT_EQ_INT(capture_hits(&cap, "warning", "larger than ValidLifetimeSec="), 2);
+        ASSERT_EQ_INT(nw->n_ra_prefixes, 0);
+        network_free(nw);
+
+        /* The same prefix twice: the later one. A /64 inside an earlier /48: the /48. */
+        capture_begin(&cap, dir);
+        nw = parse_body(dir,
+                        SEND_RA_HEAD
+                        "[IPv6Prefix]\nPrefix=2001:db8:7::/64\nOnLink=no\n"
+                        "[IPv6Prefix]\nPrefix=2001:db8:8::/48\n"
+                        "[IPv6Prefix]\nPrefix=2001:db8:7::/64\n"
+                        "[IPv6Prefix]\nPrefix=2001:db8:8:1::/64\n");
+        ASSERT_EQ_INT(capture_end(&cap, "also set at line 10, using the later one"), 1);
+        ASSERT_EQ_INT(capture_hits(&cap, "warning", "conflicts with"), 1);
+        ASSERT_EQ_INT(nw->n_ra_prefixes, 2);
+        ASSERT_EQ_INT(nw->ra_prefixes[0].prefixlen, 48);
+        ASSERT_EQ_INT(nw->ra_prefixes[1].prefixlen, 64);
+        ASSERT_TRUE(nw->ra_prefixes[1].onlink);
+        network_free(nw);
+
+        /* Without IPv6SendRA= nothing is kept, and nothing is a warning. */
+        capture_begin(&cap, dir);
+        nw = parse_body(dir,
+                        "[Match]\nName=usb0\n[IPv6Prefix]\nPrefix=fe80::/64\n[IPv6Prefix]\nPrefix=2001:db8::/64\n");
+        (void) capture_end(&cap, "");
+        ASSERT_EQ_INT(capture_hits(&cap, "warning", ""), 0);
+        ASSERT_EQ_INT(nw->n_ra_prefixes, 0);
+        network_free(nw);
+
+        test_rm_rf(dir);
+        free(dir);
+}
+
+static void test_radv_prefix_cap_and_dropins(void) {
+        char *dir = test_tmpdir_new();
+        char body[2048], *path, *dropin, *dropins[2];
+        size_t len;
+        Capture cap;
+        Network *nw = NULL;
+
+        ASSERT_TRUE(dir != NULL);
+
+        len = (size_t) snprintf(body, sizeof(body), SEND_RA_HEAD);
+        for (int i = 1; i <= 9; i++)
+                len += (size_t) snprintf(
+                                body + len, sizeof(body) - len, "[IPv6Prefix]\nPrefix=2001:db8:%d::/64\n", i);
+        capture_begin(&cap, dir);
+        nw = parse_body(dir, body);
+        ASSERT_EQ_INT(capture_end(&cap, "more than 8 [IPv6Prefix] sections"), 1);
+        ASSERT_EQ_INT(nw->n_ra_prefixes, 8);
+        network_free(nw);
+
+        /* A drop-in turns IPv6SendRA= on and adds a section of its own; its
+         * keys do not continue the main file's last section. */
+        ASSERT_EQ_INT(test_write_file(dir,
+                                      "main.network",
+                                      "[Match]\nName=usb0\n[IPv6Prefix]\nPrefix=2001:db8:1::/64\n"),
+                      0);
+        ASSERT_EQ_INT(test_write_file(dir,
+                                      "50-ra.conf",
+                                      "OnLink=no\n[Network]\nIPv6SendRA=yes\n[IPv6Prefix]\nPrefix=2001:db8:2::/64\n"
+                                      "AddressAutoconfiguration=no\n"),
+                      0);
+        path = join_path(dir, "main.network");
+        dropin = join_path(dir, "50-ra.conf");
+        dropins[0] = dropin;
+        dropins[1] = NULL;
+        ASSERT_EQ_INT(network_parse_files(path, dropins, &nw), 0);
+        ASSERT_TRUE(nw->ipv6_send_ra);
+        ASSERT_EQ_INT(nw->n_ra_prefixes, 2);
+        ASSERT_TRUE(nw->ra_prefixes[0].onlink && nw->ra_prefixes[0].autonomous);
+        ASSERT_TRUE(nw->ra_prefixes[1].onlink && !nw->ra_prefixes[1].autonomous);
+        ASSERT_TRUE(strstr(nw->ra_prefixes[1].file, "50-ra.conf") != NULL);
+        network_free(nw);
+        free(path);
+        free(dropin);
+
+        test_rm_rf(dir);
+        free(dir);
+}
+
+static void test_radv_unsupported_keys(void) {
+        char *dir = test_tmpdir_new();
+        char *path, *dropin, *dropins[2];
+        Capture cap;
+        Network *nw = NULL;
+
+        ASSERT_TRUE(dir != NULL);
+
+        capture_begin(&cap, dir);
+        nw = parse_body(dir,
+                        SEND_RA_HEAD
+                        "[IPv6SendRA]\nManaged=yes\nOtherInformation=no\nEmitDomains=yes\n"
+                        "RouterPreference=medium\nRouterPreference=high\nHopLimit=0\nDomains=example.com\n"
+                        "UplinkInterface=:auto\n"
+                        "[IPv6RoutePrefix]\nRoute=2001:db8:9::/64\nLifetimeSec=60\n"
+                        "[IPv6Prefix]\nPrefix=2001:db8::/64\nAssign=yes\nToken=eui64\n");
+        (void) capture_end(&cap, "");
+        ASSERT_EQ_INT(capture_hits(&cap, "warning", "Managed= in [IPv6SendRA] is not implemented"), 1);
+        ASSERT_EQ_INT(capture_hits(&cap, "warning", "RouterPreference= in [IPv6SendRA] is not implemented"),
+                      1);
+        ASSERT_EQ_INT(capture_hits(&cap, "warning", "Domains= in [IPv6SendRA] is not implemented"), 1);
+        ASSERT_EQ_INT(capture_hits(&cap, "warning", "[IPv6RoutePrefix] is not implemented"), 1);
+        ASSERT_EQ_INT(capture_hits(&cap, "warning", "Assign= in [IPv6Prefix] is not implemented"), 1);
+        ASSERT_EQ_INT(capture_hits(&cap, "warning", "is not implemented"), 5);
+        ASSERT_EQ_INT(capture_hits(&cap, "debug", "OtherInformation= in [IPv6SendRA]"), 1);
+        ASSERT_EQ_INT(capture_hits(&cap, "debug", "EmitDomains= in [IPv6SendRA]"), 1);
+        ASSERT_EQ_INT(capture_hits(&cap, "debug", "Token= in [IPv6Prefix]"), 1);
+        ASSERT_EQ_INT(nw->n_ra_prefixes, 1);
+        network_free(nw);
+
+        /* The same without IPv6SendRA=: debug only. */
+        capture_begin(&cap, dir);
+        nw = parse_body(dir,
+                        "[Match]\nName=usb0\n[IPv6SendRA]\nManaged=yes\n"
+                        "[IPv6RoutePrefix]\nRoute=2001:db8:9::/64\n");
+        (void) capture_end(&cap, "");
+        ASSERT_EQ_INT(capture_hits(&cap, "warning", ""), 0);
+        ASSERT_EQ_INT(capture_hits(&cap, "debug", "is not implemented"), 2);
+        network_free(nw);
+
+        /* IPv6SendRA=yes in a drop-in still makes the main file's keys warnings. */
+        ASSERT_EQ_INT(test_write_file(dir,
+                                      "main.network",
+                                      "[Match]\nName=usb0\n[IPv6SendRA]\nManaged=yes\nHopLimit=64\n"
+                                      "[Network]\nDHCPPrefixDelegation=yes\n"),
+                      0);
+        ASSERT_EQ_INT(test_write_file(dir, "50-ra.conf", "[Network]\nIPv6SendRA=yes\n"), 0);
+        path = join_path(dir, "main.network");
+        dropin = join_path(dir, "50-ra.conf");
+        dropins[0] = dropin;
+        dropins[1] = NULL;
+        capture_begin(&cap, dir);
+        ASSERT_EQ_INT(network_parse_files(path, dropins, &nw), 0);
+        (void) capture_end(&cap, "");
+        ASSERT_EQ_INT(capture_hits(&cap, "warning", "is not implemented"), 3);
+        network_free(nw);
+        free(path);
+        free(dropin);
+
+        test_rm_rf(dir);
+        free(dir);
+}
+
 int main(void) {
         test_defaults();
         test_dhcp_spellings();
@@ -2247,6 +2649,13 @@ int main(void) {
         test_dropin_masking();
         test_dropin_reload();
         test_dropin_link_state_file();
+        test_parse_sec();
+        test_radv_network_keys();
+        test_radv_router_lifetime();
+        test_radv_dns();
+        test_radv_prefix_sections();
+        test_radv_prefix_cap_and_dropins();
+        test_radv_unsupported_keys();
 
         printf("test-netd-network: ok\n");
         return EXIT_SUCCESS;

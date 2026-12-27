@@ -24,6 +24,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#include "../util.h"
 #include "netd-addr.h"
 
 typedef struct Netd Netd;
@@ -160,6 +161,38 @@ typedef struct NetworkRoute {
  * is bounded. */
 #define NETWORK_ROUTE_MAX 16
 
+/*
+ * One [IPv6Prefix] section: a prefix the router advertisements of the link
+ * carry. A Network holds only entries that can be sent: verification drops
+ * the sections networkd drops, and link-local and multicast prefixes.
+ */
+typedef struct NetworkRaPrefix {
+        struct in6_addr prefix; /* masked to prefixlen */
+        uint8_t prefixlen;
+        bool prefix_set;        /* Prefix= seen with a valid value */
+        bool onlink;            /* OnLink=, default yes */
+        bool autonomous;        /* AddressAutoconfiguration=, default yes */
+        bool invalid;           /* a value failed to parse: the section goes, as in networkd */
+        uint32_t valid_sec;     /* ValidLifetimeSec=; UINT32_MAX for infinity */
+        uint32_t preferred_sec; /* PreferredLifetimeSec= */
+        const char *file;       /* as NetworkAddress.file */
+        unsigned line;          /* of the section header */
+} NetworkRaPrefix;
+
+/* Each costs 32 bytes in every advertisement; the receive side of netd keeps 8. */
+#define NETWORK_RA_PREFIX_MAX 8
+/* RDNSS addresses per advertisement. */
+#define NETWORK_RADV_DNS_MAX 8
+
+/* networkd's defaults and bounds (networkd-radv.c, sd-radv.c). */
+#define NETWORK_RADV_ROUTER_LIFETIME_DEFAULT 1800
+#define NETWORK_RADV_ROUTER_LIFETIME_MIN 4
+#define NETWORK_RADV_ROUTER_LIFETIME_MAX 9000
+#define NETWORK_RADV_VALID_LIFETIME_DEFAULT 3600
+#define NETWORK_RADV_PREFERRED_LIFETIME_DEFAULT 1800
+/* DNSLifetimeSec='s default; the key itself is not read. */
+#define NETWORK_RADV_DNS_LIFETIME 3600
+
 /* One DNS= server, IPv4 or IPv6, in the order the file lists it. */
 typedef struct NetworkDns {
         uint8_t family; /* AF_INET or AF_INET6 */
@@ -275,6 +308,20 @@ struct Network {
         uint32_t ra_route_metric[3];
         NetworkRaToken ra_token;       /* Token=, or IPv6Token= in [Network] */
         struct in6_addr ra_token_addr; /* NETWORK_RA_TOKEN_STATIC: the low 64 bits */
+
+        /* --- [Network] IPv6SendRA=, IPv6Forwarding=, [IPv6SendRA], [IPv6Prefix] --- */
+        bool ipv6_send_ra;
+        int ipv6_forwarding;               /* -1 unset, 0, 1 */
+        uint16_t radv_router_lifetime_sec; /* 0, or 4..9000 */
+        bool radv_emit_dns;                /* EmitDNS=, default yes */
+        /* DNS=, in order, at most NETWORK_RADV_DNS_MAX; :: stands for
+         * _link_local. Owned; cleared when IPv6SendRA= is off. */
+        struct in6_addr *radv_dns;
+        size_t n_radv_dns;
+        /* In file order, at most NETWORK_RA_PREFIX_MAX. Owned; empty when
+         * IPv6SendRA= is off. */
+        NetworkRaPrefix *ra_prefixes;
+        size_t n_ra_prefixes;
 };
 
 /* --- netd-network.c --- */
@@ -334,6 +381,17 @@ const NetworkAddress *network_first_address_v4(const Network *nw);
  * so no caller has to remember that YES and IPV4 both count and IPV6 does
  * not. */
 bool network_dhcp4_enabled(const Network *nw);
+
+/*
+ * A time span as networkd's [IPv6SendRA] and [IPv6Prefix] keys take it, in
+ * the subset where netd and systemd's parse_sec() agree: "infinity", a bare
+ * number of seconds, or one or more <number><unit> groups, optionally
+ * separated by spaces, with the units us, usec, ms, msec, s, sec, second(s),
+ * m, min, minute(s), h, hr, hour(s), d, day(s). Fractions, signs and other
+ * units are refused. 0 with *ret set (USEC_INFINITY for "infinity"), or
+ * -EINVAL.
+ */
+int netd_parse_sec(const char *s, usec_t *ret);
 
 /* The TCA_KIND name ("fq_codel", "fq", "cake"), NULL for NONE. */
 const char *network_qdisc_to_string(NetworkQdisc q);
