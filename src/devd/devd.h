@@ -147,6 +147,7 @@ struct Devd {
         /* --- the rule engine (devd-rules.c, devd-match.c, devd-run.c) --- */
         DevdRuleSet *rules;
         DevdRun run;
+        PicoTimerEvent *run_retry_event; /* DEVD_RUN_RETRY_MSEC after a failed fork */
 
         /*
          * One reusable device context rather than one per event. It is about

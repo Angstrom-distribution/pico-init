@@ -69,6 +69,12 @@
 #define DEVD_RUN_QUEUE_MAX 1024
 #define DEVD_RUN_QUEUE_BYTES_MAX (512u * 1024u)
 
+/*
+ * How long after a failed fork(2) the loop tries the queue again. A child's
+ * exit also brings a retry, but the children still running may never exit.
+ */
+#define DEVD_RUN_RETRY_MSEC 250
+
 typedef struct DevdRunLane DevdRunLane;
 
 typedef struct DevdRunChild {
@@ -94,6 +100,7 @@ typedef struct DevdRun {
         unsigned n_failed;       /* exited non-zero or on a signal */
         unsigned n_dropped;      /* refused at submit, or queued and never started */
         unsigned n_dropped_full; /* refused since a command last left the queue, for one summary line */
+        bool retry;              /* a command stays queued because fork(2) failed */
 } DevdRun;
 
 /* Zero the table and point the helper directory at DEVD_RUN_HELPER_DIR. */
@@ -144,3 +151,7 @@ size_t devd_run_pending(const DevdRun *r);
 
 /* Commands queued and not started yet. */
 size_t devd_run_queued(const DevdRun *r);
+
+/* True when the last attempt to start a queued command failed in fork(2) and
+ * the caller should call devd_run_reap() again after DEVD_RUN_RETRY_MSEC. */
+bool devd_run_retry_wanted(const DevdRun *r);
