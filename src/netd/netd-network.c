@@ -1648,6 +1648,8 @@ int netd_parse_sec(const char *s, usec_t *ret) {
                 if (n == 0)
                         return -EINVAL;
                 s += n;
+                while (*s == ' ' || *s == '\t')
+                        s++;
 
                 while ((s[ulen] >= 'a' && s[ulen] <= 'z') || (s[ulen] >= 'A' && s[ulen] <= 'Z'))
                         ulen++;
