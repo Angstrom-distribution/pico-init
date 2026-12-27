@@ -476,7 +476,7 @@ static void test_queue_bounds(void) {
 
         devd_run_init(&run);
         ASSERT_EQ_INT(devd_run_set_helper_dir(&run, root), 0);
-        fill_slots(&run, 1);
+        fill_slots(&run, 2);
 
         big_env[0] = big;
         for (int i = 0; i < 4; i++)
@@ -485,14 +485,20 @@ static void test_queue_bounds(void) {
 
         ASSERT_EQ_INT(devd_run_submit(&run, "/devices/test/big4", "slow.sh 0", big_env), -ENOBUFS);
 
+        /* Full by bytes with the count far from its bound: a second refusal
+         * joins the first episode instead of closing it and opening another. */
+        ASSERT_EQ_INT(devd_run_submit(&run, "/devices/test/big5", "slow.sh 0", big_env), -ENOBUFS);
+        ASSERT_EQ_INT(run.n_dropped_full, 2);
+
         big_env[0] = huge;
         ASSERT_EQ_INT(devd_run_submit(&run, "/devices/test/huge", "slow.sh 0", big_env), -E2BIG);
         ASSERT_EQ_INT(devd_run_queued(&run), 4);
-        ASSERT_EQ_INT(run.n_dropped, 2);
+        ASSERT_EQ_INT(run.n_dropped, 3);
 
-        /* Room again once they have run. */
+        /* Room again once they have run, and the episode summarised. */
         drain(&run, 10000);
         ASSERT_EQ_INT(devd_run_pending(&run), 0);
+        ASSERT_EQ_INT(run.n_dropped_full, 0);
         ASSERT_EQ_INT(run.n_started, DEVD_RUN_CHILDREN_MAX + 4);
         ASSERT_EQ_INT(run.queued_bytes, 0);
         ASSERT_EQ_INT(devd_run_submit(&run, "/devices/test/big4", "slow.sh 0", env), 0);

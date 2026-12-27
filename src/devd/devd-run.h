@@ -93,7 +93,7 @@ typedef struct DevdRun {
         unsigned n_reaped;
         unsigned n_failed;       /* exited non-zero or on a signal */
         unsigned n_dropped;      /* refused at submit, or queued and never started */
-        unsigned n_dropped_full; /* refused since the queue last had room, for one summary line */
+        unsigned n_dropped_full; /* refused since a command last left the queue, for one summary line */
 } DevdRun;
 
 /* Zero the table and point the helper directory at DEVD_RUN_HELPER_DIR. */
